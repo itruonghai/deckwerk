@@ -243,6 +243,7 @@ export function capabilities(): Capability[] {
       when: 'Any result clip. This editor exists for this.',
       notes: [
         'start/end are seconds; end: null means the end of the file. Looping honours them.',
+        'playbackRate (data-playback-rate) plays the clip faster or slower: 2 is twice as fast, 0.5 half speed; leave it out for normal speed. start/end stay in the file’s own seconds. A sync group plays at its clock clip’s speed, so give every member the same one.',
         'autoplay/loop/muted default to true — a slide video normally plays itself. Set autoplay: false when a build starts it on a click instead.',
         'controls: true hands the audience a scrubber; normally leave it off.',
         'poster is a still shown before playback begins; null lets the first frame stand in.',
@@ -270,6 +271,40 @@ export function capabilities(): Capability[] {
           id: 'cap-video-t2',
           trigger: { on: 'mediaEnd', ref: 'cap-video', delay: 0 },
           action: { type: 'appear', target: 'cap-video-caption', value: null },
+        },
+      ],
+    },
+    {
+      id: 'audio',
+      what: 'Sound clips: a waveform with a play button, or a Keynote/PowerPoint-style speaker icon.',
+      when: 'A voice, music, a sonified signal, an audio result to play to the room.',
+      notes: [
+        'Import the file first (`asset import`); mp3, wav, m4a, flac play as they are, AIFF/Ogg/Opus/WMA are re-encoded to AAC.',
+        'In HTML it is `<div data-element="audio" data-src="assets/…" data-display="waveform|icon" data-controls="true">` with its box in the style, like any object. A bare `<audio src controls>` with a box works too.',
+        'display "waveform" (default) draws the clip’s waveform with a play button beside it; the played part fills in with `color`. "icon" is a speaker icon; while presenting it gets a small control bar, or is hidden altogether when controls is false.',
+        'controls (default true) lets the presenter play, pause and seek it by hand; clicks on it never advance the slide.',
+        'A clip plays from a build: add `{trigger: click, action: play}` (the editor adds one for every sound it imports), or set autoplay: true to start when the slide appears. Leaving the slide stops it; stepping back onto a slide never plays a sound.',
+        'start/end trim it non-destructively and loop honours them; playbackRate (data-playback-rate) changes speed, keeping the pitch. A `mediaEnd` build on the clip waits for it to finish.',
+        'waveform (data-waveform) is the measured waveform, written by the importer (asset import hands back markup carrying it); leave it alone. Without it the waveform is measured from the file when shown.',
+      ],
+      elements: [
+        text('cap-audio-title', 'A sound, played on a click', TITLE, { class: ['role-title'] }),
+        {
+          id: 'cap-audio', type: 'audio', x: 600, y: 420, w: 720, h: 160, rot: 0, z: 2,
+          opacity: 1, class: [], style: {}, src: 'assets/tone.mp3', display: 'waveform',
+          controls: true, autoplay: false, loop: false, start: 0, end: null, color: '#3d7de0',
+        },
+        {
+          id: 'cap-audio-icon', type: 'audio', x: 900, y: 680, w: 120, h: 120, rot: 0, z: 3,
+          opacity: 1, class: [], style: {}, src: 'assets/tone.mp3', display: 'icon',
+          controls: true, autoplay: false, loop: false, start: 0, end: null, playbackRate: 1.5,
+        },
+      ],
+      timeline: [
+        {
+          id: 'cap-audio-t1',
+          trigger: { on: 'click', ref: null, delay: 0 },
+          action: { type: 'play', target: 'cap-audio', value: null },
         },
       ],
     },
@@ -472,6 +507,7 @@ export function capabilities(): Capability[] {
         "{ type: 'pulse', target, term: '2' } enlarges that term for a moment (scale default 1.6, duration default 800 ms) and settles it back exactly; without term the whole object pulses. Any object can pulse. 'jiggle' (wobbles side to side, duration default 700 ms) and 'pop' (a smooth bump that eases up and back down, scale default 1.3, duration default 700 ms) take the same target and term. action.damping (0 to 1) sets how softly each moves — see builds.",
         'In authoring HTML, on the text element: data-term-build="click" (data-term-effect="color" data-term-color="#d9480f" data-term-duration="400" data-term="2" optional) and data-pulse="click" data-pulse-term="2" (data-pulse-scale="1.6" data-pulse-duration="800" data-pulse-damping="0.8" optional; data-pulse-lift="true" lifts a whole-object pulse); likewise data-jiggle="click" (data-jiggle-term, data-jiggle-duration, data-jiggle-damping) and data-pop="click" (data-pop-term, data-pop-scale, data-pop-duration, data-pop-damping). A page states the first build of each kind; the Build panel can add more.',
         'Jumping to a step, the presenter preview and PDF export show the finished state of each step; a pulse, a jiggle or a pop leaves no state behind.',
+        'A term build whose equation marks no terms, or that names a term the equation does not mark, does nothing on screen: apply warns, and validate lists it under buildProblems.',
       ],
       elements: [
         text('cap-eqb-title', 'Momentum balance, term by term', TITLE, { class: ['role-title'] }),

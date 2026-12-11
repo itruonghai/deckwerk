@@ -27,6 +27,8 @@ import { selectionPreventsAdvance } from '../player/presentationPointer.js';
 import { withLinkedMedia } from '@shared/linkedMedia.js';
 import type { PresenceState, RemoteCommand, RemoteState } from '@shared/collab.js';
 import { bindSwipe, PresenterRemotes } from './remoteControl.js';
+import { SERVER_TUTORIAL_DECK_ID } from '@shared/tutorial.js';
+import { mountTutorialBar } from './tutorialBar.js';
 
 /**
  * The collab presentation page, in either of its two roles.
@@ -70,7 +72,7 @@ function hint(): HTMLElement {
 }
 
 function goFullscreen(): void {
-  if (embedded || document.fullscreenElement) return;
+  if (embedded || tutorialViewer || document.fullscreenElement) return;
   document.documentElement.requestFullscreen().then(() => {
     awaitingFullscreenGesture = false;
     hint().remove();
@@ -90,7 +92,11 @@ function consumeFullscreenGesture(): boolean {
 }
 
 window.addEventListener('keydown', (event) => {
-  if (event.key === 'f' || event.key === 'F') goFullscreen();
+  if ((event.key === 'f' || event.key === 'F')
+    && role === 'audience'
+    && !(event.target as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable]')) {
+    goFullscreen();
+  }
 }, true);
 
 const params = new URLSearchParams(location.search);
@@ -107,7 +113,14 @@ if (!deckId) {
   document.body.textContent = 'Missing ?deck= parameter.';
   throw new Error('missing deck');
 }
-const startSlide = Math.max(0, Number(params.get('slide') ?? '1') - 1);
+/**
+ * `slide` is a 1-based number, or a slide's id — the form a link into the
+ * tutorial takes (FEATURES.md), since ids survive slides being added. An id
+ * is resolved once the deck arrives (`applyDeck`).
+ */
+const slideParam = params.get('slide') ?? '1';
+const slideIdParam = /^\d+$/.test(slideParam) ? null : slideParam;
+const startSlide = slideIdParam ? 0 : Math.max(0, Number(slideParam) - 1);
 /**
  * Inclusive last slide, 1-based in the URL like `slide`. Present honours a
  * multi-slide rail selection: advancing past the end ends the show rather than
@@ -118,6 +131,13 @@ const range: PresentationRange | null = endParam !== null && Number.isFinite(Num
   ? { start: startSlide, end: Math.max(startSlide, Number(endParam) - 1) }
   : null;
 const agentViewer = params.get('agent') === '1';
+/**
+ * The deck server's shared tutorial, which nobody may edit: it reaches this
+ * page because the editor shell sends every view-only visitor here. It is
+ * read rather than projected, so it stays out of fullscreen, Escape goes back
+ * to the presentations, and a bar offers a copy of one's own to try it in.
+ */
+const tutorialViewer = deckId === SERVER_TUTORIAL_DECK_ID && !agentViewer;
 // Embedded: the editor tab mounted us in an iframe it already fullscreened, so
 // fullscreen is somebody else's job and exiting means telling the parent.
 const embedded = params.get('embed') === '1' && window.parent !== window;
@@ -127,7 +147,7 @@ let role: PresentationRole = params.get('role') === 'speaker' ? 'speaker' : 'aud
 // An agent viewer is a passive screenshot surface, never half of a presenter's
 // two-window setup; giving it a bus would let it answer a real presenter's
 // hello with its own state.
-const bus = agentViewer ? null : createPresentationBus(deckId);
+let bus = agentViewer ? null : createPresentationBus(deckId);
 
 /**
  * The talk's clips and pictures, downloaded once and shown from memory.
@@ -216,6 +236,12 @@ function reportShownSlide(): void {
 }
 
 function exitPresentation(): void {
+  if (tutorialViewer && !embedded) {
+    location.href = '/';
+    return;
+  }
+  speaker?.destroy();
+  speaker = null;
   remotes?.endAll();
   announceExit();
   bus?.close();
@@ -377,6 +403,13 @@ function mountSpeaker(): void {
     host: speakerHost,
     resolveSrc,
     onCommand: sendCommand,
+    onNotesChange: (slideId, notes) => {
+      if (!deck) return;
+      const slides = deck.slides.map((slide) => slide.id === slideId ? { ...slide, notes } : slide);
+      const nextDeck = { ...deck, slides };
+      bridge.localEdit(deck, nextDeck, 'Edit speaker notes');
+      applyDeck(nextDeck, null, 'session');
+    },
     // The browser cannot place a window on a display, so this swaps which
     // surface plays which role instead of moving either of them.
     swapLabel: 'Switch views',
@@ -437,6 +470,10 @@ function applyDeck(nextDeck: Deck, nextThemeCss: string | null, source: 'seed' |
     speaker?.setTheme(nextThemeCss);
   }
   if (first) {
+    if (slideIdParam) {
+      const index = nextDeck.slides.findIndex((slide) => slide.id === slideIdParam);
+      if (index >= 0) openAt = { slide: index, step: 0 };
+    }
     // Which source got the deck on screen first. Worth having in the DOM: it is
     // the difference between painting immediately and waiting out a WebSocket
     // handshake, and it is otherwise invisible once the slide is up.
@@ -463,9 +500,9 @@ bus?.subscribe((message) => {
     // Whichever surface already has the deck seeds the other, so the second
     // window paints from memory instead of waiting out its own handshake.
     if (!deck) return;
-    bus.post({ kind: 'seed', deck, themeCss, mediaVariants: mediaVariantsSnapshot(), hostClientId: hostClientId ?? undefined });
+    bus?.post({ kind: 'seed', deck, themeCss, mediaVariants: mediaVariantsSnapshot(), hostClientId: hostClientId ?? undefined });
     // Only the audience owns the cursor, so only it reports where the show is.
-    if (role === 'audience') bus.post({ kind: 'state', state: lastState });
+    if (role === 'audience') bus?.post({ kind: 'state', state: lastState });
     return;
   }
   if (message.kind === 'seed') {
@@ -513,7 +550,7 @@ bus?.subscribe((message) => {
   } else if (command.type === 'swapDisplays') {
     // The audience decides the exchange so there is one authority for the
     // cursor; the speaker takes over from exactly where this surface was.
-    bus.post({ kind: 'swap', cursor: player.getCursor(), startedAt, slideStartedAt });
+    bus?.post({ kind: 'swap', cursor: player.getCursor(), startedAt, slideStartedAt });
     setRole('speaker');
   }
 });
@@ -579,6 +616,7 @@ function remoteButton(className: string): HTMLButtonElement {
  */
 const launcher = remotes ? remoteButton('remote-launcher') : null;
 if (launcher) document.body.append(launcher);
+if (tutorialViewer && !embedded) mountTutorialBar(document.body);
 let launcherTimer = 0;
 window.addEventListener('pointermove', (event) => {
   if (!launcher || role !== 'audience' || event.pointerType === 'touch') return;
@@ -716,6 +754,14 @@ const bridge = new CollabBridge(wsUrl, name ? `${name} (${label.toLowerCase()})`
   // someone who may no longer see it.
   onRefused: (reason) => {
     refused = true;
+    deck = null;
+    speaker?.destroy();
+    speaker = null;
+    player?.destroy();
+    player = null;
+    remotes?.endAll();
+    bus?.close();
+    bus = null;
     stageHost.replaceChildren();
     connectionNotice.showEnded(reason.startsWith('your access')
       ? 'You no longer have access to this presentation.'

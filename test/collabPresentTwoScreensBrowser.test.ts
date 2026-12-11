@@ -71,7 +71,9 @@ const TWO_SCREENS = `(() => {
     availLeft: 1512, availTop: 0, availWidth: 1920, availHeight: 1080,
   };
   Object.defineProperty(Screen.prototype, 'isExtended', { configurable: true, get: () => true });
-  window.getScreenDetails = async () => ({ screens: [laptop, projector], currentScreen: laptop });
+  // One live ScreenDetails, as Chrome keeps: currentScreen follows the window.
+  const details = Object.assign(new EventTarget(), { screens: [laptop, projector], currentScreen: laptop });
+  window.getScreenDetails = async () => details;
   const query = navigator.permissions.query.bind(navigator.permissions);
   navigator.permissions.query = (descriptor) => descriptor && descriptor.name === 'window-management'
     ? Promise.resolve({ state: 'granted' })
@@ -82,6 +84,12 @@ const TWO_SCREENS = `(() => {
   Element.prototype.requestFullscreen = function (options) {
     window.__fullscreenScreens.push(options && options.screen ? options.screen.label : null);
     window.__activationAtFullscreen.push(navigator.userActivation.isActive);
+    // Chrome moves the window to the screen asked for, unless the window
+    // manager keeps it where it is (Hyprland).
+    if (options && options.screen && !window.__windowStaysPut) {
+      details.currentScreen = options.screen;
+      details.dispatchEvent(new Event('currentscreenchange'));
+    }
     return requestFullscreen.call(this);
   };
   window.__opened = [];
@@ -118,38 +126,44 @@ afterEach(async () => {
   workDir = '';
 });
 
+/** The deck open in a browser editor tab that sees two screens. */
+async function openEditorWithTwoScreens(): Promise<Cdp> {
+  workDir = await mkdtemp(join(tmpdir(), 'collab-two-screens-'));
+  const decksRoot = join(workDir, 'decks');
+  const deckDir = join(decksRoot, DECK_ID);
+  const profileDir = join(workDir, 'electron-profile');
+  await mkdir(deckDir, { recursive: true });
+  await mkdir(profileDir, { recursive: true });
+  await saveDeck(deckDir, deck());
+  await writeFile(join(deckDir, 'theme.css'), '.slide { background: #fff; color: #111; }\n', 'utf8');
+
+  server = await startCollabServer({
+    rootDir: decksRoot, clientDir: await collabClientDir(), host: '127.0.0.1', port: 0,
+  });
+  browser = await launchBrowser(
+    `http://127.0.0.1:${server.port}/?deck=${DECK_ID}&name=${encodeURIComponent(USER)}`,
+    profileDir,
+  );
+  const target = await findTarget(
+    browser.debugPort,
+    (t) => t.url.includes(`deck=${DECK_ID}`) && !t.url.includes('present.html'),
+    browser.log,
+  );
+  const editor = await Cdp.connect(target.webSocketDebuggerUrl!);
+  pages.push(editor);
+  await eventually(
+    async () => editor.evaluate<boolean>(
+      `document.getElementById('status')?.textContent?.includes(${JSON.stringify(`connected as ${USER}`)}) === true`,
+    ),
+    'browser editor did not finish connecting',
+  );
+  expect(await editor.evaluate<boolean>(TWO_SCREENS)).toBe(true);
+  return editor;
+}
+
 describe.skipIf(!electronBinary)('presenting from the browser with a second screen', () => {
   it('puts the audience on the projector and Speaker View on the laptop from one click', async () => {
-    workDir = await mkdtemp(join(tmpdir(), 'collab-two-screens-'));
-    const decksRoot = join(workDir, 'decks');
-    const deckDir = join(decksRoot, DECK_ID);
-    const profileDir = join(workDir, 'electron-profile');
-    await mkdir(deckDir, { recursive: true });
-    await mkdir(profileDir, { recursive: true });
-    await saveDeck(deckDir, deck());
-    await writeFile(join(deckDir, 'theme.css'), '.slide { background: #fff; color: #111; }\n', 'utf8');
-
-    server = await startCollabServer({
-      rootDir: decksRoot, clientDir: await collabClientDir(), host: '127.0.0.1', port: 0,
-    });
-    browser = await launchBrowser(
-      `http://127.0.0.1:${server.port}/?deck=${DECK_ID}&name=${encodeURIComponent(USER)}`,
-      profileDir,
-    );
-    const target = await findTarget(
-      browser.debugPort,
-      (t) => t.url.includes(`deck=${DECK_ID}`) && !t.url.includes('present.html'),
-      browser.log,
-    );
-    const editor = await Cdp.connect(target.webSocketDebuggerUrl!);
-    pages.push(editor);
-    await eventually(
-      async () => editor.evaluate<boolean>(
-        `document.getElementById('status')?.textContent?.includes(${JSON.stringify(`connected as ${USER}`)}) === true`,
-      ),
-      'browser editor did not finish connecting',
-    );
-    expect(await editor.evaluate<boolean>(TWO_SCREENS)).toBe(true);
+    const editor = await openEditorWithTwoScreens();
 
     // Plain Present, not the Speaker View entry: with a second screen,
     // Speaker View is automatic, as in the desktop app.
@@ -168,9 +182,9 @@ describe.skipIf(!electronBinary)('presenting from the browser with a second scre
     expect(await editor.evaluate<Array<string | null>>('window.__fullscreenScreens')).toEqual([]);
 
     const audienceTarget = await findTarget(
-      browser.debugPort,
+      browser!.debugPort,
       (t) => t.url.includes('present.html') && !t.url.includes('role=speaker') && !t.url.includes('embed=1'),
-      browser.log,
+      browser!.log,
     );
     const audience = await Cdp.connect(audienceTarget.webSocketDebuggerUrl!);
     pages.push(audience);

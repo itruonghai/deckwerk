@@ -15,10 +15,11 @@ import { isEditorTarget, launchDesktopApp, materializeDesktopApp } from './suppo
  * `DECKWERK_UPDATE_FEED` points electron-updater's generic provider at a
  * folder served on localhost — the same latest*.yml a GitHub release
  * carries — and lets this unpackaged run check against it. The suite walks
- * the paths a person sees: an app that never asks the feed by itself, even
- * with a newer release there; the menu item answering "x.y.z is the latest
- * version"; and a newer release offered with its notes, downloading nothing
- * until the person says Update. The download and install are exercised on
+ * the paths a person sees: the automatic check raising a notice for a newer
+ * release, and Check Automatically turning it off; with it off, an app that
+ * never asks the feed by itself; the menu item answering "x.y.z is the
+ * latest version"; and a newer release offered with its notes, downloading
+ * nothing until the person says Update. The download and install are exercised on
  * a real AppImage by the release workflow
  * (scripts/smoke-test-appimage-update.mjs) and by hand on macOS
  * (docs/RELEASING.md, "Trying an update end to end").
@@ -40,7 +41,9 @@ afterEach(async () => {
   appProcess = null;
   await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
   server = null;
-  if (workDir) await rm(workDir, { recursive: true, force: true });
+  // Chromium's helper processes can still be writing the profile as the
+  // main process exits, which fails a one-shot rmdir with ENOTEMPTY.
+  if (workDir) await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   workDir = '';
 });
 
@@ -85,9 +88,16 @@ const pressDialogButton = (label: string): string => `(() => {
   return true;
 })()`;
 
-/** Open the DeckWerk menu and choose an item, as a person would. */
+/**
+ * Open the DeckWerk menu and choose an item, as a person would. False until
+ * the toolbar is there: the updater answers as soon as the preload runs,
+ * before the editor has drawn its toolbar, and on a slow CI runner the menu
+ * button was not there yet to click.
+ */
 const chooseMenuItem = (label: string): string => `(() => {
-  document.querySelector('.brand-button').click();
+  const brand = document.querySelector('.brand-button');
+  if (!brand) return false;
+  brand.click();
   const item = [...document.querySelectorAll('.shape-menu .shape-menu-item')]
     .find((candidate) => candidate.textContent === ${JSON.stringify(label)});
   if (!item) {
@@ -99,7 +109,7 @@ const chooseMenuItem = (label: string): string => `(() => {
 })()`;
 
 describe.skipIf(!electronBinary)('checking for updates in the desktop app', () => {
-  it('never checks unasked, says when it is the latest, and offers a newer release only when asked', async () => {
+  it('with automatic checks off, never checks unasked, says when it is the latest, and offers a newer release when asked', async () => {
     workDir = await mkdtemp(join(tmpdir(), 'deckwerk-update-check-'));
     const feedDir = join(workDir, 'feed');
     const profileDir = join(workDir, 'electron-profile');
@@ -124,7 +134,7 @@ describe.skipIf(!electronBinary)('checking for updates in the desktop app', () =
       profileDir,
       // APPIMAGE makes a Linux run update the way an AppImage does; macOS
       // and Windows ignore it.
-      env: { DECKWERK_UPDATE_FEED: feed, APPIMAGE: join(workDir, 'DeckWerk.AppImage') },
+      env: { DECKWERK_UPDATE_FEED: feed, APPIMAGE: join(workDir, 'DeckWerk.AppImage'), DECKWERK_UPDATE_AUTO_CHECK: '0' },
     });
     appProcess = app.process;
     const target = await findTarget(app.debugPort, isEditorTarget, app.log);
@@ -138,8 +148,8 @@ describe.skipIf(!electronBinary)('checking for updates in the desktop app', () =
     expect(state.mode.kind).toBe('auto');
     const current = state.currentVersion;
 
-    // A newer release is on the feed from the start, and nobody asks: the
-    // app must not go looking, nor offer anything.
+    // A newer release is on the feed from the start, automatic checks are
+    // off and nobody asks: the app must not go looking, nor offer anything.
     await writeFile(join(feedDir, CHANNEL_FILE), manifest('99.0.0', 'Unasked.'));
     await new Promise((resolve) => setTimeout(resolve, 12_000));
     expect(requests).toEqual([]);
@@ -147,7 +157,7 @@ describe.skipIf(!electronBinary)('checking for updates in the desktop app', () =
 
     // The menu, with nothing newer on the feed.
     await writeFile(join(feedDir, CHANNEL_FILE), manifest(current, 'The same release.'));
-    expect(await cdp.evaluate(chooseMenuItem('Check for Updates…'))).toBe(true);
+    await eventually(() => cdp.evaluate<boolean>(chooseMenuItem('Check for Updates…')), 'the DeckWerk menu never offered Check for Updates…');
     const latest = await eventually(
       () => cdp.evaluate<DialogState | null>(readDialog),
       'no answer to Check for Updates',
@@ -170,7 +180,7 @@ describe.skipIf(!electronBinary)('checking for updates in the desktop app', () =
       '99.0.0',
       '<h2>New</h2><p onclick="alert(1)">Faster <strong>video</strong></p><script>window.pwned = 1</script>',
     ));
-    expect(await cdp.evaluate(chooseMenuItem('Check for Updates…'))).toBe(true);
+    await eventually(() => cdp.evaluate<boolean>(chooseMenuItem('Check for Updates…')), 'the DeckWerk menu never offered Check for Updates…');
     const offer = await eventually(
       () => cdp.evaluate<DialogState | null>(readDialog),
       'the newer release was not offered',
@@ -193,6 +203,158 @@ describe.skipIf(!electronBinary)('checking for updates in the desktop app', () =
       .toMatchObject({ downloading: false, downloaded: false });
   }, 120_000);
 
+  it('checks by itself after launch, shows a notice for a newer release, and stops when told to', async () => {
+    workDir = await mkdtemp(join(tmpdir(), 'deckwerk-update-auto-'));
+    const feedDir = join(workDir, 'feed');
+    const profileDir = join(workDir, 'electron-profile');
+    await mkdir(feedDir, { recursive: true });
+    await mkdir(profileDir, { recursive: true });
+    await writeFile(join(feedDir, CHANNEL_FILE), manifest('99.0.0', '<p>Found by itself</p>'));
+
+    const requests: string[] = [];
+    server = createServer((request, response) => {
+      const path = (request.url ?? '/').split('?')[0].replace(/^\/+/, '');
+      requests.push(path);
+      readFile(join(feedDir, path)).then(
+        (body) => response.writeHead(200, { 'content-type': 'text/yaml' }).end(body),
+        () => response.writeHead(404).end(),
+      );
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const feed = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+
+    const appDir = join(workDir, 'app');
+    await materializeDesktopApp(appDir, 'deckwerk-update-auto-test');
+    const app = await launchDesktopApp(appDir, [], {
+      profileDir,
+      env: {
+        DECKWERK_UPDATE_FEED: feed,
+        APPIMAGE: join(workDir, 'DeckWerk.AppImage'),
+        DECKWERK_UPDATE_AUTO_CHECK_DELAY_MS: '3000',
+      },
+    });
+    appProcess = app.process;
+    const target = await findTarget(app.debugPort, isEditorTarget, app.log);
+    editor = await Cdp.connect(target.webSocketDebuggerUrl!);
+    const cdp = editor;
+
+    const state = await eventually(
+      () => cdp.evaluate<{ currentVersion: string; autoCheck: boolean }>('window.api.updates.state()'),
+      'the editor never exposed the updater',
+    );
+    expect(state.autoCheck).toBe(true);
+
+    const readNotice = `(() => {
+      const notice = document.querySelector('.update-notice');
+      if (!notice) return null;
+      return {
+        title: notice.querySelector('.update-notice-title')?.textContent ?? '',
+        detail: notice.querySelector('.update-notice-detail')?.textContent ?? '',
+        buttons: [...notice.querySelectorAll('button')].map((button) => button.textContent),
+      };
+    })()`;
+    const notice = await eventually(
+      () => cdp.evaluate<{ title: string; detail: string; buttons: string[] } | null>(readNotice),
+      `the automatic check raised no notice\nfeed requests: ${JSON.stringify(requests)}`,
+      (value) => value !== null,
+    );
+    expect(notice).toEqual({
+      title: 'DeckWerk 99.0.0 is available',
+      detail: `You have ${state.currentVersion}.`,
+      buttons: ['What\u2019s New', 'Later', 'Update'],
+    });
+    // No dialog stands in the way: the notice leaves the editor usable.
+    expect(await cdp.evaluate(readDialog)).toBeNull();
+
+    // Later closes it, and nothing was downloaded: only the manifest was read.
+    expect(await cdp.evaluate(`(() => {
+      const later = [...document.querySelectorAll('.update-notice button')].find((b) => b.textContent === 'Later');
+      later?.click();
+      return Boolean(later);
+    })()`)).toBe(true);
+    expect(await cdp.evaluate(readNotice)).toBeNull();
+    expect(new Set(requests)).toEqual(new Set([CHANNEL_FILE]));
+    expect(await cdp.evaluate<{ downloading: boolean; downloaded: boolean }>('window.api.updates.state()'))
+      .toMatchObject({ downloading: false, downloaded: false });
+
+    // Check Automatically in the DeckWerk menu turns it off, and the choice is kept.
+    await eventually(() => cdp.evaluate<boolean>(chooseMenuItem('Check Automatically')), 'the DeckWerk menu never offered Check Automatically');
+    await eventually(
+      () => cdp.evaluate<{ autoCheck: boolean }>('window.api.updates.state()'),
+      'Check Automatically did not turn the automatic check off',
+      (value) => value.autoCheck === false,
+    );
+    const saved = JSON.parse(await eventually(
+      () => readFile(join(profileDir, 'updates.json'), 'utf8').catch(() => null),
+      'the choice was not saved',
+      (value) => value !== null,
+    ) as string) as { autoCheck: boolean };
+    expect(saved).toEqual({ autoCheck: false });
+  }, 120_000);
+
+  it.runIf(process.platform === 'linux')('tells a .deb or tar.gz install about a newer release and offers its page', async () => {
+    workDir = await mkdtemp(join(tmpdir(), 'deckwerk-update-package-'));
+    const feedDir = join(workDir, 'feed');
+    const profileDir = join(workDir, 'electron-profile');
+    await mkdir(feedDir, { recursive: true });
+    await mkdir(profileDir, { recursive: true });
+    await writeFile(join(feedDir, 'latest-linux.yml'), manifest('99.0.0', '<p>For packages</p>'));
+    const requests: string[] = [];
+    server = createServer((request, response) => {
+      const path = (request.url ?? '/').split('?')[0].replace(/^\/+/, '');
+      requests.push(path);
+      readFile(join(feedDir, path)).then(
+        (body) => response.writeHead(200, { 'content-type': 'text/yaml' }).end(body),
+        () => response.writeHead(404).end(),
+      );
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const feed = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+
+    const appDir = join(workDir, 'app');
+    await materializeDesktopApp(appDir, 'deckwerk-update-package-test');
+    // No APPIMAGE: this run updates the way a .deb does.
+    const app = await launchDesktopApp(appDir, [], {
+      profileDir,
+      env: { DECKWERK_UPDATE_FEED: feed, APPIMAGE: '', DECKWERK_UPDATE_AUTO_CHECK_DELAY_MS: '1000' },
+    });
+    appProcess = app.process;
+    const target = await findTarget(app.debugPort, isEditorTarget, app.log);
+    editor = await Cdp.connect(target.webSocketDebuggerUrl!);
+    const cdp = editor;
+    const state = await eventually(
+      () => cdp.evaluate<{ currentVersion: string; mode: { kind: string } }>('window.api.updates.state()'),
+      'the editor never exposed the updater',
+    );
+    expect(state.mode.kind).toBe('release-page');
+
+    const buttons = await eventually(
+      () => cdp.evaluate<string[] | null>(`(() => {
+        const notice = document.querySelector('.update-notice');
+        return notice ? [...notice.querySelectorAll('button')].map((b) => b.textContent) : null;
+      })()`),
+      `the automatic check raised no notice\nfeed requests: ${JSON.stringify(requests)}`,
+      (value) => value !== null,
+    );
+    expect(buttons).toEqual(['What\u2019s New', 'Later', 'Download']);
+
+    // What's New: the notes, and the release page instead of a download.
+    expect(await cdp.evaluate(`(() => {
+      const button = [...document.querySelectorAll('.update-notice button')].find((b) => b.textContent === 'What\u2019s New');
+      button?.click();
+      return Boolean(button);
+    })()`)).toBe(true);
+    const offer = await eventually(
+      () => cdp.evaluate<DialogState | null>(readDialog),
+      'What\u2019s New showed nothing',
+      (dialog) => dialog?.title === 'Update available',
+    );
+    expect(offer?.notes).toBe('<p>For packages</p>');
+    expect(offer?.buttons).toEqual(['Not Now', 'Open Release Page']);
+    expect(await cdp.evaluate(pressDialogButton('Not Now'))).toBe(true);
+    expect(new Set(requests)).toEqual(new Set(['latest-linux.yml']));
+  }, 120_000);
+
   it('is a no-op in a development run, and says so when asked', async () => {
     workDir = await mkdtemp(join(tmpdir(), 'deckwerk-update-dev-'));
     const profileDir = join(workDir, 'electron-profile');
@@ -210,7 +372,7 @@ describe.skipIf(!electronBinary)('checking for updates in the desktop app', () =
       'the editor never exposed the updater',
     );
     expect(state.mode).toEqual({ kind: 'none', reason: 'development' });
-    expect(await cdp.evaluate(chooseMenuItem('Check for Updates…'))).toBe(true);
+    await eventually(() => cdp.evaluate<boolean>(chooseMenuItem('Check for Updates…')), 'the DeckWerk menu never offered Check for Updates…');
     const dialog = await eventually(() => cdp.evaluate<DialogState | null>(readDialog), 'no answer in development');
     expect(dialog?.title).toBe('Updates are off in development');
     expect(await cdp.evaluate(pressDialogButton('OK'))).toBe(true);

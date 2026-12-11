@@ -490,8 +490,9 @@ export function validateDeckIntegrity(deck: Deck, assetExists?: (src: string) =>
     for (const element of slide.elements) {
       if (elementIds.has(element.id)) errors.push(`Duplicate element id: ${element.id}`);
       elementIds.add(element.id);
-      if (assetExists && (element.type === 'image' || element.type === 'video' || element.type === 'web')) {
-        const linked = element.type !== 'web' && isLinkedMediaSrc(element.src);
+      if (assetExists && (element.type === 'image' || element.type === 'video' || element.type === 'web' || element.type === 'audio')) {
+        // Only images and videos may carry linked https: URLs; audio and web must resolve locally.
+        const linked = (element.type === 'image' || element.type === 'video') && isLinkedMediaSrc(element.src);
         if (!linked && !assetExists(element.src)) errors.push(`Missing asset for ${element.id}: ${element.src}`);
         const linkedPoster = element.type === 'video' && isLinkedMediaSrc(element.poster);
         if ((element.type === 'video' || element.type === 'web') && element.poster && !linkedPoster && !assetExists(element.poster)) {

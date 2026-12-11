@@ -470,6 +470,96 @@ body.panel-resizing iframe { pointer-events: none; }
 .light-table-card.drop-before .light-table-thumb { box-shadow: -4px 0 0 var(--accent), 0 0 0 1px var(--line); }
 .light-table-card.drop-after .light-table-thumb { box-shadow: 4px 0 0 var(--accent), 0 0 0 1px var(--line); }
 
+/* Search (searchDialog.ts, DeckWerk menu → Search…): a field, the matching
+   slides as snippet rows, and a collapsible grid of their previews drawn
+   with the light table's cards. */
+.workflow-dialog.search-dialog {
+  width: min(860px, calc(100vw - 48px));
+  max-height: calc(100vh - 56px);
+  overflow: hidden;
+}
+.search-dialog-input { width: 100%; box-sizing: border-box; flex: none; }
+.search-dialog-summary { flex: none; margin: 0; color: var(--muted); font-size: 12px; }
+.search-dialog-list {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 32vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.search-dialog-list:empty { display: none; }
+.search-dialog-row {
+  display: flex;
+  width: 100%;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.search-dialog-row:hover,
+.search-dialog-row:focus-visible { background: var(--accent-soft); }
+.search-dialog-number {
+  flex: none;
+  min-width: 2.5em;
+  color: var(--muted);
+  font: 11px var(--mono);
+  text-align: right;
+}
+.search-dialog-snippet { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-dialog-snippet mark {
+  padding: 0 1px;
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+  font-weight: 600;
+}
+.search-dialog-meta { flex: none; color: var(--muted); font: 11px var(--mono); }
+.search-dialog-previews {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.search-dialog-previews.collapsed { flex: none; }
+.search-dialog-toggle {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: 600 10px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .08em;
+  cursor: pointer;
+}
+.search-dialog-toggle:hover { color: var(--text); }
+.search-dialog-chevron { transition: transform .12s ease; }
+.search-dialog-previews.collapsed .search-dialog-chevron { transform: rotate(-90deg); }
+.search-dialog-grid {
+  display: grid;
+  min-height: 0;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 16px 14px;
+  align-content: start;
+  justify-items: center;
+  padding: 4px 4px 8px;
+  overflow-y: auto;
+}
+.search-dialog-previews.collapsed .search-dialog-grid { display: none; }
+.search-dialog-more { grid-column: 1 / -1; margin: 0; }
+
 .zoom-controls .rulers-toggle.active {
   background: var(--accent-soft);
   color: var(--accent);
@@ -848,6 +938,64 @@ body.panel-resizing iframe { pointer-events: none; }
 .element.editing [contenteditable] {
   cursor: text;
   user-select: text;
+}
+
+/*
+ * List markers while a box is edited: the same pixels type.css paints, drawn
+ * by boxes WebKit can move the caret past.
+ *
+ * WebKit cannot move the caret up or down into or out of a line that holds
+ * an atomic inline (an inline-block) and nothing but a `<br>`, and type.css
+ * draws every marker as an inline-block. So in Safari, ArrowDown from the
+ * bullet above an empty one did nothing, ArrowUp from the bullet below did
+ * nothing, and the next keystroke landed on the line the caret was stuck on
+ * (Nov 2026). Chromium navigates either way. A non-atomic inline or an
+ * out-of-flow box does not trip it:
+ *
+ * - The disc becomes an inline with no advance whose own box is a disc-sized
+ *   circle on the baseline, painted where the inline-block painted it by an
+ *   offset shadow. The box starts where the text does, so the caret of an
+ *   empty item is drawn after the bullet, not before it (see type.css).
+ *   `--list-item-em` carries the item's em into it: its own font size is
+ *   zero, so that its box sits exactly on the baseline.
+ * - A text marker (a number, the dash) keeps its inline-block wherever its
+ *   line has text, which aligns it with the baseline of whatever the line
+ *   holds. On a line that starts with a `<br>` it is taken out of flow at the
+ *   line's start; that line is the bare strut, so the marker's own line, in
+ *   the item's font, has the same baseline.
+ *
+ * `test/listArrowNavigationBrowser.test.ts` walks the caret through both.
+ */
+@property --list-item-em {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+.element.editing .text-body li {
+  --list-item-em: 1em;
+}
+.element.editing .text-body ul > li:not(ul ul > li)::before {
+  position: static;
+  display: inline;
+  min-width: 0;
+  height: auto;
+  font-size: 0;
+  /* Nor a line height: an inline's own line height is laid out around the
+     baseline, and a fixed one (the box's line spacing) made the line taller. */
+  line-height: 0;
+  vertical-align: baseline;
+  margin: 0 calc(-0.3125 * var(--list-item-em)) 0 0;
+  padding: calc(0.15625 * var(--list-item-em));
+  border-radius: 50%;
+  background: none;
+  /* One indent left, and up from the baseline to 0.16em under the disc. */
+  box-shadow: calc(-1.4 * var(--list-item-em)) calc(-0.31625 * var(--list-item-em)) 0 0 currentColor;
+}
+.element.editing .text-body :is(ol > li, ul ul > li):has(> br:first-child)::before {
+  position: absolute;
+  left: auto;
+  margin-right: 0;
+  margin-left: -1.4em;
 }
 
 .sel-box {
@@ -1414,6 +1562,13 @@ body.panel-resizing iframe { pointer-events: none; }
    than magnified. A white ring and a soft shadow lift it off any slide,
    photos included; several builds on one object widen it into a pill
    ("1,3"). */
+/* Pointing at a build in the Build panel: its objects stand out, the rest of
+   the slide (and the other badges) step back. */
+.build-highlight { position: absolute; left: 0; top: 0; z-index: 5; overflow: visible; pointer-events: none; }
+.build-highlight-veil { fill: rgb(0 0 0 / 55%); }
+.build-highlight-outline { fill: none; stroke: var(--accent); }
+.build-badge.dimmed { opacity: 0.3; }
+
 .build-badge {
   position: absolute;
   z-index: 6;
@@ -3282,9 +3437,12 @@ button.morph-object-hit.selected-source:hover:not(:disabled) {
 .canvas-host .editor-table-border-preview-left::after { left: 0; }
 .canvas-host .editor-table-border-preview-right::after { right: 0; }
 
-.table-column-buttons { flex-wrap: wrap; }
-.table-column-buttons button { flex: 1 1 calc(50% - 4px); }
-.table-column-buttons button.danger { color: var(--danger); }
+.table-column-buttons,
+.table-row-buttons { flex-wrap: wrap; }
+.table-column-buttons button,
+.table-row-buttons button { flex: 1 1 calc(50% - 4px); }
+.table-column-buttons button.danger,
+.table-row-buttons button.danger { color: var(--danger); }
 .table-border-buttons { flex-wrap: wrap; }
 .table-border-buttons button { flex: 1 1 calc(50% - 4px); }
 .table-border-buttons button[aria-pressed="true"] {
@@ -3300,6 +3458,26 @@ button.morph-object-hit.selected-source:hover:not(:disabled) {
    against the dark pasteboard is what marks where the slide ends. */
 .canvas-host .slide-layer,
 .canvas-host .slide-layer > .slide { overflow: visible; }
+
+/* Off-slide text that would not read on the pasteboard, recoloured in a copy
+   clipped to outside the slide (offSlideText.ts). The copy paints only its
+   recoloured glyphs: no ground, fills or shadows of its own. */
+.offslide-text-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.offslide-text-layer > .slide {
+  overflow: visible;
+  background: none !important;
+}
+.offslide-text-layer .element,
+.offslide-text-layer .element *:not(.katex *) {
+  background: none !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  outline: none !important;
+}
 
 /* --- filesystem agent panel and scratchpad --- */
 
@@ -3808,6 +3986,42 @@ button.morph-object-hit.selected-source:hover:not(:disabled) {
 .update-notes pre { white-space: pre-wrap; }
 .update-notes-text { white-space: pre-wrap; }
 .update-notes-empty { color: var(--muted); }
+/* The automatic check's notice: a card in the corner, above the status bar,
+   that leaves the editor usable until the person answers it. */
+.update-notice {
+  position: fixed;
+  z-index: 9000;
+  right: 16px;
+  bottom: 40px;
+  display: flex;
+  width: min(340px, calc(100vw - 32px));
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: 0 12px 40px rgb(0 0 0 / 45%);
+  color: var(--text);
+}
+.update-notice-title { font-weight: 600; }
+.update-notice-detail { color: var(--muted); }
+.update-notice .workflow-actions { margin-top: 6px; }
+/* Question? Ask your agent!: the prompt to paste, shown whole and selectable. */
+.confirm-dialog.ask-agent-dialog { width: min(600px, calc(100vw - 48px)); }
+.ask-agent-prompt {
+  margin: 0;
+  max-height: min(260px, 40vh);
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font: 12px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 .paste-theme-description { margin: 0; color: var(--text); }
 .paste-theme-detail { margin: 0; color: var(--muted); line-height: 1.6; }
 .paste-theme-actions { flex-wrap: wrap; }
@@ -3934,6 +4148,15 @@ button.deck-picker-row.active { border-color: var(--accent); }
 .deck-picker-crumb:disabled { opacity: 1; font-weight: 600; }
 .deck-picker-crumb-sep { color: var(--muted, #8a93a6); }
 .deck-picker-folder .deck-picker-name::before { content: '📁  '; }
+/* Private / Public only: the public view is for spotting what should not be public. */
+.deck-picker-scope { display: flex; flex: none; }
+.deck-picker-scope-button + .deck-picker-scope-button { margin-left: -1px; }
+.deck-picker-scope-button[aria-pressed="true"] {
+  position: relative;
+  border-color: var(--accent);
+  background: var(--accent-soft, transparent);
+  color: var(--accent-text, var(--accent));
+}
 /* Import progress. The toolbar's status line is behind this overlay, so an
    upload has to report itself here or it reports itself nowhere. */
 .deck-picker-progress {
@@ -3943,6 +4166,71 @@ button.deck-picker-row.active { border-color: var(--accent); }
   background: var(--panel-2, var(--bg));
   color: var(--text);
   font: 500 11px var(--mono);
+}
+.deck-picker-more { display: none; }
+
+/* On a phone the picker is the whole page, and a row is a name with a line of
+   facts under it — size, last edit, who is in it, owner, access — instead of
+   seven columns. A row's buttons fold away behind its ⋯. */
+@media (max-width: 640px) {
+  .workflow-dialog.deck-picker {
+    --deck-picker-gutter: 12px;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    border: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  .workflow-overlay:has(> .deck-picker) { padding: 0; }
+  .deck-picker-head { flex-wrap: wrap; gap: 6px; }
+  .deck-picker-head h2 { font-size: 12px; }
+  .deck-picker-trail { flex-basis: 100%; }
+  .deck-picker-columns { display: none; }
+  .deck-picker-list { padding-top: 6px; padding-bottom: 6px; }
+  .deck-picker-group { margin-top: 18px; padding: 0 10px 4px; }
+  .deck-picker-row-group { flex-wrap: wrap; gap: 0; border-bottom: 1px solid var(--line); }
+  .deck-picker-row {
+    display: flex;
+    min-height: 52px;
+    flex-wrap: wrap;
+    align-content: center;
+    gap: 3px 10px;
+    padding: 9px 10px;
+  }
+  .deck-picker-name { flex: 1 0 100%; font-size: 15px; }
+  /* Created: last edit says more on a small screen. */
+  .deck-picker-cell:nth-child(3), .deck-picker-cell:empty { display: none; }
+  .deck-picker-cell { max-width: 100%; }
+  .deck-picker-more {
+    display: block;
+    flex: none;
+    width: 44px;
+    min-height: 44px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--muted, #8a93a6);
+    font-size: 18px;
+  }
+  .deck-picker-row-group.open .deck-picker-more { color: var(--text); }
+  .deck-picker-actions { display: none; width: auto; }
+  .deck-picker-row-group.open .deck-picker-actions {
+    display: flex;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 0 10px 10px;
+  }
+  .deck-picker-actions .deck-picker-share { min-height: 36px; }
+  .deck-picker-crumb { min-height: 32px; }
+  .deck-picker-foot {
+    flex-wrap: wrap;
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+  .deck-picker-foot .deck-picker-progress { flex-basis: 100%; }
+  .deck-picker-foot .workflow-actions { flex: 1 0 100%; flex-wrap: wrap; justify-content: stretch; margin-left: 0; }
+  .deck-picker-foot .workflow-actions > * { flex: 1 1 auto; min-height: 40px; }
 }
 .share-dialog-body { display: flex; flex-direction: column; gap: 16px; }
 .share-dialog-owner { margin: 0; color: var(--muted, #8a93a6); }
@@ -4006,6 +4294,125 @@ button.deck-picker-row.active { border-color: var(--accent); }
 .web-export-quality { padding-top: 4px; }
 .web-export-detail { margin: 0; min-height: 3.6em; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .pdf-export-builds { padding: 8px 0 4px; }
+
+/* Open: this computer and the deck servers (openDialog.ts). */
+.open-dialog { width: min(640px, calc(100vw - 56px)); }
+.open-dialog-sources { grid-auto-columns: minmax(0, max-content); }
+.open-dialog-sources .segment-button { padding: 0 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.open-dialog-body { display: flex; flex-direction: column; gap: 10px; min-height: 220px; }
+.open-dialog-message { margin: 0; color: var(--muted); line-height: 1.5; }
+.open-dialog-message.is-error { color: var(--danger); }
+.open-dialog-choose, .open-dialog-body > button { align-self: flex-start; }
+.open-dialog-crumbs { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; color: var(--muted); }
+.open-dialog-crumb { border-color: transparent; background: transparent; padding: 2px 4px; }
+.open-dialog-crumb:disabled { opacity: 1; color: var(--text); }
+.open-dialog-list { display: flex; flex-direction: column; max-height: 50vh; overflow: auto; border: 1px solid var(--line); }
+.open-dialog-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  text-align: left;
+}
+.open-dialog-row:last-child { border-bottom: 0; }
+.open-dialog-row:hover:not(:disabled), .open-dialog-row:focus-visible { background: var(--accent-soft); }
+.open-dialog-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.open-dialog-row span { flex: none; color: var(--muted); }
+.open-dialog-row.is-folder strong { color: var(--accent-text); }
+/* Recents: where each deck lives, said the way the toolbar's server chip says it. */
+.open-dialog-row.is-recent { justify-content: flex-start; align-items: baseline; }
+.open-dialog-row.is-recent strong { flex: 1; min-width: 0; }
+.open-dialog-row.is-recent .open-dialog-detail {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.open-dialog-row .open-dialog-origin {
+  display: inline-flex;
+  flex: 0 0 128px;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 10.5px var(--mono);
+}
+.open-dialog-origin::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--muted);
+  border-radius: 50%;
+}
+.open-dialog-row[data-origin="server"] .open-dialog-origin { color: var(--accent-text, var(--accent)); }
+.open-dialog-row[data-origin="server"] .open-dialog-origin::before { border-color: var(--accent); background: var(--accent); }
+.open-dialog-connect { display: flex; gap: 8px; align-items: flex-end; }
+.open-dialog-connect .field { flex: 1; margin-bottom: 0; }
+.open-dialog-spacer { flex: 1; }
+
+/* Upload to server: where a local deck goes, and who may open it there (uploadDialog.ts). */
+.upload-dialog { width: min(520px, calc(100vw - 56px)); }
+.upload-dialog .field { margin-bottom: 0; }
+.upload-dialog-message { margin: 0; color: var(--muted); line-height: 1.5; }
+.upload-dialog-note { min-height: 3em; }
+.upload-dialog-note.is-error { color: var(--danger); }
+.upload-dialog-access { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.upload-dialog-access[hidden], .upload-dialog .field[hidden] { display: none; }
+
+/* Sync changes after offline edits on both sides (mergeDialog.ts). */
+.merge-dialog { width: min(720px, calc(100vw - 56px)); }
+.merge-dialog-lead { margin: 0; color: var(--muted); line-height: 1.5; }
+.merge-dialog-bulk { display: flex; gap: 8px; }
+.merge-dialog-list { display: flex; flex-direction: column; gap: 10px; }
+.merge-item { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); }
+.merge-item header { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.merge-item header span { color: var(--muted); }
+.merge-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.merge-side {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  padding: 8px;
+  text-align: left;
+}
+.merge-side.is-chosen { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: var(--accent-soft); }
+.merge-side-label { font-weight: 600; }
+.merge-side.is-chosen .merge-side-label { color: var(--accent-text); }
+.merge-side-detail { color: var(--muted); overflow-wrap: anywhere; }
+/* The rail's slide ground: a slide without a background colour is white. */
+.merge-thumb { position: relative; overflow: hidden; max-width: 100%; border: 1px solid var(--line); background: #fff; pointer-events: none; }
+.merge-thumb > .rail-thumb-inner { overflow: hidden; }
+/* Drawn at canvas scale: 18px is about 2px in a 216px miniature. */
+.merge-thumb .merge-changed { outline: 18px solid var(--accent); outline-offset: 6px; }
+.merge-side-changes { margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: 0.92em; overflow-wrap: anywhere; }
+.merge-side-changes li + li { margin-top: 2px; }
+.merge-thumb.is-gone { display: grid; place-items: center; background: var(--canvas-ground); color: var(--muted); }
+.merge-dialog-others summary { cursor: pointer; color: var(--muted); }
+.merge-dialog-others[open] summary { margin-bottom: 6px; }
+.merge-auto { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 0; border-top: 1px solid var(--line); }
+.merge-auto > span { min-width: 0; color: var(--muted); }
+.merge-auto strong { color: var(--text); font-weight: 600; }
+.merge-auto-choice { flex: none; width: 180px; }
+.merge-dialog-status { flex: 1; align-self: center; color: var(--muted); }
+.merge-dialog-status.is-error { color: var(--danger); }
+
+/* A server deck's connection, in the toolbar beside its name (main.ts). */
+.remote-status { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+.remote-status[hidden] { display: none; }
+.remote-status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.remote-status[data-state="online"]::before { background: var(--green); }
+.remote-status[data-state="offline"]::before { background: var(--yellow); }
+.remote-status[data-state="error"]::before { background: var(--danger); }
+.remote-status button { padding: 0 6px; }
 
 /* Object names in the build, Morph and object lists carry colour swatches so
    two shapes of the same geometry are still told apart at a glance. */
@@ -4852,6 +5259,10 @@ button.cthread-where:disabled { cursor: default; opacity: 1; }
 .video-playback-options > .panel-action { width: auto; margin: 0; padding: 0 10px; height: 26px; font-size: 10.5px; white-space: nowrap; }
 /* A synced group's length: a strip of its own, the width of the panel. */
 .video-playback-options > .sync-length-field { grid-column: 1 / -1; margin: 2px 0 0; }
+/* Speed: a labelled number of its own row, under the flag strip. */
+.video-playback-options > .video-speed-field { grid-column: 1 / -1; margin: 2px 0 0; }
+/* Several videos have no preview button: the flag strip takes the whole row. */
+.video-playback-options > .video-checkbox-grid:first-child { grid-column: 1 / -1; }
 .video-checkbox-grid {
   display: grid;
   grid-auto-flow: column;
@@ -5027,7 +5438,7 @@ button.ghost:hover:not(:disabled) { color: var(--text); background: transparent;
    EditorCanvas.beginPlayback); the slide and its handles wait underneath. */
 .build-preview-shield { position: fixed; z-index: 30; overflow: hidden; }
 .build-preview-frame { position: absolute; }
-.canvas-host.build-previewing > .stage > :is(.slide-layer, .overlay-layer) { opacity: 0; }
+.canvas-host.build-previewing > .stage > :is(.slide-layer, .offslide-text-layer, .overlay-layer) { opacity: 0; }
 
 .step-label { margin-bottom: 4px; }
 .timeline-row { gap: 6px; padding: 6px; }
@@ -5045,42 +5456,73 @@ button.ghost:hover:not(:disabled) { color: var(--text); background: transparent;
 .build-card-what > .build-term-color { grid-column: 1 / -1; }
 .build-scale-wrap { width: 72px; }
 
-/* Build order: one compact row per build under the click that starts it, so
-   the slide's choreography reads at a glance (timelinePanel.ts). */
-.build-overview { display: flex; flex-direction: column; gap: 2px; max-height: 340px; overflow-y: auto; }
-.build-overview-step {
-  margin: 8px 0 3px;
-  color: var(--muted);
-  font: 9.5px var(--mono);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-.build-overview-step:first-child { margin-top: 0; }
-.build-overview-row {
+/* Build order: one single-line row per build, the builds of each click
+   beside one pill with that click's number, so a long slide's whole
+   choreography fits in view (timelinePanel.ts). */
+.build-overview {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-areas: "num name effect" "num when when";
-  column-gap: 8px;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-auto-rows: min-content;
+  column-gap: 6px;
   row-gap: 1px;
-  align-items: center;
-  padding: 5px 6px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  cursor: pointer;
+  align-content: start;
+  max-height: max(340px, 55vh);
+  overflow-y: auto;
 }
-.build-overview-row:hover { background: rgb(255 255 255 / 5%); }
+.build-click-pill {
+  grid-column: 1;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 2px 5px 0;
+  box-sizing: border-box;
+  border-radius: 10px;
+  background: var(--build-mark);
+  color: var(--on-build-mark);
+  font: 600 10.5px/16px system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+  cursor: grab;
+}
+.build-click-pill[data-drop-mode="before"] { box-shadow: 0 0 0 2px var(--accent); }
+.build-click-pill.dragging { opacity: 0.4; }
+.build-click-pill:not(:first-child),
+.build-overview-row[data-click-start]:not(:nth-child(2)) { margin-top: 5px; }
+.build-overview-row {
+  grid-column: 2;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  min-height: 20px;
+  padding: 1px 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+  /* Shift-click picks a range of builds, not a run of their text. */
+  user-select: none;
+}
+.build-overview-row:hover,
+.build-overview-row.linked { background: rgb(255 255 255 / 7%); }
 .build-overview-row.selected { border-color: var(--accent); background: var(--accent-soft); }
 .build-overview-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .build-overview-row.dragging { opacity: 0.4; }
 .build-overview-row[data-drop-mode="before"] { box-shadow: inset 0 2px 0 var(--accent); }
 .build-overview-row[data-drop-mode="after"] { box-shadow: inset 0 -2px 0 var(--accent); }
 .build-overview-row[data-drop-mode="fuse"] { outline: 2px solid var(--accent); background: var(--accent-soft); }
-.build-overview-row > .build-num { grid-area: num; }
-.build-overview-row > .build-target-name { grid-area: name; overflow: hidden; font-size: 11px; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
-.build-overview-effect { grid-area: effect; color: var(--text); font: 10.5px var(--mono); white-space: nowrap; }
-.build-overview-when { grid-area: when; color: var(--muted); font: 10px var(--mono); }
+.build-overview-row[data-group-drop="before"] { box-shadow: inset 0 2px 0 var(--accent); }
+.build-overview-row[data-group-drop="after"] { box-shadow: inset 0 -2px 0 var(--accent); }
+.build-overview-row[data-group-drop="fuse"] { background: var(--accent-soft); }
+.build-overview-row > .build-target-name { flex: 1 1 auto; min-width: min(6em, 45%); overflow: hidden; font-size: 11px; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
+/* When the row is short of room the effect gives way long before the name. */
+.build-overview-effect { flex: 0 50 auto; min-width: 0; overflow: hidden; color: var(--muted); font: 10px var(--mono); text-overflow: ellipsis; white-space: nowrap; }
+.build-overview-when { flex: none; margin-left: -3px; color: var(--muted); font: 10px var(--mono); white-space: nowrap; }
+.build-overview-when::before { content: "· "; }
+.build-overview-when:empty { display: none; }
 /* A build that runs on its own (after or with the one before) sits under it. */
-.build-overview-row:not([data-trigger="click"]) { margin-left: 14px; }
+.build-overview-row:not([data-trigger="click"]):not([data-click-start]) { padding-left: 16px; }
+.build-multi-pick { display: flex; flex-direction: column; gap: 6px; }
+.build-multi-pick .insp-hint { margin: 0; }
 
 /* The picked build's settings: a label column and the control beside it. */
 .build-detail-section .timeline-row { padding: 2px 0 0; }
@@ -5163,7 +5605,7 @@ button.ghost:hover:not(:disabled) { color: var(--text); background: transparent;
 .design-slide-preview > .slide { position: absolute; inset: 0; }
 .design-slide-preview .text-body,
 .design-slide-preview .text-content { visibility: visible; }
-.canvas-host.design-slide-previewing > .stage > .overlay-layer { visibility: hidden; }
+.canvas-host.design-slide-previewing > .stage > :is(.offslide-text-layer, .overlay-layer) { visibility: hidden; }
 .design-slide-preview-banner {
   position: absolute;
   top: 10px;

@@ -252,7 +252,9 @@ there too — the list is a checklist, not an error. Scope it to the slides you
 are actually editing with `--slide <id|number|a-b>` (repeatable, or comma-separated) or
 `--selected`; structural `errors` stay deck-wide either way. It also lists
 `mathProblems`: text elements whose `$`/`$$` maths opens and never closes,
-which the slide shows as raw TeX (usually a `<` inside maths; see below).
+which the slide shows as raw TeX (usually a `<` inside maths; see below). And
+`buildProblems`: equation term builds with nothing to step through, because
+the equation marks no terms (`\step{1}{…}`) or not the one the build names.
 
 **Write semantic markup; put reusable classes in `theme.css`.** The walk bakes
 layout from any CSS, keeps a dissolving container's paint (background, border,
@@ -297,7 +299,19 @@ turns into, not a list of things to opt into.
   seconds; an exported `<video src>` also carries `#t=<start>` so the page
   previews the right frame. The file is the `src` without that fragment, and
   `deck.json` never stores one: a hand-written `src="x.mp4#t=15,20"` with no
-  `data-trim` lands as `src: "x.mp4"`, `start: 15`, `end: 20`.
+  `data-trim` lands as `src: "x.mp4"`, `start: 15`, `end: 20`. A clip's
+  speed is `data-playback-rate="2"` (`playbackRate` in `deck.json`; absent
+  means normal speed), so don't re-encode a clip just to speed it up.
+- **Sound** — `<div data-element="audio" data-src="assets/voice.mp3"
+  data-display="waveform">` with its box in the style (a bare `<audio src
+  controls>` with a box works too). `data-display="icon"` shows a speaker
+  icon instead of the waveform, as Keynote and PowerPoint do;
+  `data-controls="false"` takes away the presenter's play button (an icon is
+  then hidden while presenting). It plays from a build — give it a `play`
+  entry on a click (`data-build` on it, or the timeline block), or
+  `data-autoplay="true"` — and stops when the slide is left. `data-trim`,
+  `data-loop` and `data-playback-rate` work as on a video. Leave
+  `data-waveform` (the measured waveform) as exported.
 - **Crops** — `object-fit: cover/contain` with an `object-position` that is
   not the default is a crop, and it is measured into the deck's own
   `sourceBox`, so the framing you chose is what the crop tool picks up when
@@ -338,6 +352,69 @@ turns into, not a list of things to opt into.
   owner as the CSS said.
 - **Backgrounds** — a photograph or gradient on a container that dissolves is
   kept as a painted box underneath the words it was behind.
+
+### Morph and build animations
+
+Author transitions and builds directly in HTML with `data-*` attributes; run
+`slide-agent capabilities morph builds equation-builds` for worked examples.
+
+**Morph (slide-to-slide transitions).** Pair objects across two consecutive
+`<section>`s by giving both the same `data-morph="<id>"` (any unique string per
+slide) and marking the destination `<section>` with
+`data-morph-from-previous="true"` (and optional `data-morph-duration="800"` in
+ms, default `1000`):
+
+```html
+<section class="slide">
+  <h1 class="role-title" data-morph="eq">$$\nabla \cdot \sigma = 0$$</h1>
+</section>
+<section class="slide" data-morph-from-previous="true" data-morph-duration="800">
+  <h1 class="role-title" data-morph="eq" style="font-size: 48px;">
+    $$\nabla \cdot \sigma + f = \rho \ddot{u}$$
+  </h1>
+</section>
+```
+
+- Objects that are visually identical on both slides stay put automatically
+  without needing `data-morph`.
+- Unpaired objects on the outgoing slide fade out; unpaired objects on the
+  incoming slide fade in.
+- Pair only objects of the same type, and keep each `data-morph` value unique
+  within a slide.
+- **Equation Morph:** when two paired math elements have different TeX, DeckWerk
+  matches shared KaTeX glyphs and moves each glyph individually while fading
+  added and removed terms.
+
+**Build animations (within a slide).** Objects without a build attribute are
+visible from the start.
+
+- **Appear / reveal:** add `data-build="click"` (or `"afterPrev"`, `"withPrev"`,
+  `"mediaEnd"`; append `+ms` for a delay, e.g. `data-build="afterPrev+300"`).
+  Optional effect: `data-build-effect="dissolve"` | `"blur"` | `"pop"`
+  (`data-build-pop-from="0.6"`, `data-build-pop-peak="1.06"`) | `"draw"` (Line
+  Draw on shapes), plus `data-build-duration="600"` in ms.
+- **Order:** builds run in document order by default; add `data-build-order="2"`
+  (1-based) to place an object's appearance at a specific step regardless of
+  paint order.
+- **Emphasis actions** (animate an object and return it to rest):
+  `data-pulse="click"` (`data-pulse-scale="1.6"`, `data-pulse-duration="800"`,
+  `data-pulse-damping="0.8"`, `data-pulse-lift="true"`),
+  `data-jiggle="click"` (`data-jiggle-duration`, `data-jiggle-damping`), and
+  `data-pop="click"` (`data-pop-scale="1.3"`, `data-pop-duration`,
+  `data-pop-damping`).
+- **Equation term builds:** wrap terms in `\step{1}{…}`, `\step{2}{…}` (or named
+  `\step{force}{…}`) inside `$…$`/`$$…$$` and add `data-term-build="click"` on
+  the element (`data-term-effect="color"`, `data-term-color="#d9480f"`,
+  `data-term-duration="400"`, `data-term="2"` optional). Emphasis actions also
+  target a single term via `data-pulse-term="2"`, `data-jiggle-term`, or
+  `data-pop-term`.
+- **Code line builds:** `data-build-lines="each; highlight:3-5; dim:7"` on
+  `<pre>`.
+- **Complex timelines:** for disappears, by-paragraph reveals, media
+  play/pause/seek, or multiple builds on one object, include a
+  `<script type="application/deckwerk-timeline">[…]</script>` block in the
+  `<section>` referencing elements by `data-element-id` (one timeline entry per
+  line; see `slide-agent capabilities builds`).
 
 ### What to avoid
 
@@ -571,7 +648,7 @@ per change the server accepted, so that when something vanishes there is a
 record of who or what removed it, and the removed content itself. Each line
 has the time, the session `seq` (restarting when the server reopens the deck),
 `kind` (`txn`, or `replace` for a deck.json written on disk behind the
-server), the `label`, the `author` (the display name the room saw; on an
+server and merged into the live deck), the `label`, the `author` (the display name the room saw; on an
 access-controlled server the `login` it was admitted under; the peer's
 `clientId`; `agent` for a bridge or the HTTP agent API; `via`
 `socket`/`http`/`disk`/`server`; `agentFor`, the participant a bridge speaks
@@ -815,9 +892,12 @@ required.
 
 `live` tells you which world you are in:
 
-- **`live: true`** — the editor is open. Its in-memory deck is the real
-  document, `deckRevision` is that deck's hash (which may lead `diskRevision`
-  by an autosave), and transactions are applied by the editor itself.
+- **`live: true`** — the editor is open, or a collaboration server hosts the
+  deck. Its in-memory deck is the real document, `deckRevision` is that
+  deck's hash (which may lead `diskRevision` by an autosave), and
+  transactions are applied by the editor or the server itself. A hosted deck
+  also reports `hostedBy` (the server) and `hostedDeckId`; the selection is
+  that of the person in it.
 - **`live: false`** — no editor. `deck.json` is the document. Any selection
   shown is a *hint* recovered from the last session's sidecar, filtered to ids
   that still exist; `stale: true` means that sidecar was left behind by an app
@@ -826,6 +906,20 @@ required.
 The sidecar lives in `~/.deckwerk/runtime/<deck>-<hash>/`, never in the
 deck folder — it is ephemeral state, not part of the document, and it stays out
 of git.
+
+**A deck on a collaboration server is never edited on disk.** A server
+writes `.deckwerk-server.json` at the root of the folder it serves (on this
+machine, `/srv/deckwerk/decks`), and `slide-agent` run on a deck folder under
+it — `context`, `apply --html`, `transaction apply` and everything built on
+it, `history --restore` — sends its change to the server, which applies it
+as a transaction in the live session: everyone in the deck sees it land, it
+is in their History, and nothing anybody is typing is lost. Writing
+`deck.json` beside a running server raced its autosave: while someone typed,
+the change was written over and still reported as applied. If the server is
+running but does not answer, `slide-agent` says so and changes nothing.
+Anything else that writes `deck.json` there (a script, git) is merged into
+the live deck; a change to an object someone is editing at that moment
+loses to theirs, and the file as written stays in the deck's versions.
 
 ### Computed scenes, for inspection rather than authoring
 
@@ -871,7 +965,8 @@ slide-agent render ~/talks/millivid --selected \
 `--annotate` outlines every object and labels it with its element id, marking
 the selection in red. `--built` fires every build so the finished slide is
 captured rather than its opening state. Renders go through the same player the
-projector runs, and need `npm run build:export` once.
+projector runs, built from this checkout's own sources: the first render after
+a code change takes a second or two longer while it builds.
 
 ### Change the deck with a transaction — the fallback path
 
@@ -943,7 +1038,11 @@ slide-agent asset import ~/talks/millivid ~/Downloads/teaser.mov
 ```
 
 It returns deck-relative `src` paths ready to drop into an element. One
-unsupported file does not lose the rest of a batch — check `failures`.
+unsupported file does not lose the rest of a batch — check `failures`. Sound
+files import the same way (mp3, wav, m4a, flac as they are; AIFF, Ogg, Opus
+and WMA re-encoded to AAC, which Safari and Chromium both play); each comes
+back with its duration and a `markup` line to paste, whose `data-waveform` is the
+measured waveform.
 
 Research, figure extraction and citation lookup are yours, not the editor's. A
 reference is an ordinary text element ("SIREN, Sitzmann et al."); there is no

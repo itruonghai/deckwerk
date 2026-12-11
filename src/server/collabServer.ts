@@ -76,11 +76,29 @@ import { stripScriptsKeepingTimeline } from '../shared/htmlSafety.js';
 import { PLAYER_TYPE_CSS } from '../shared/playerTypeCss.js';
 import { authoringPageHtml, type TextOverflow } from '../shared/htmlMeasure.js';
 import { deckRevision } from '../main/agentRuntime.js';
-import { applyAgentTransaction, importGaps as importGapsOf, validateDeckIntegrity, type AgentOperation } from '../shared/agent.js';
+import { assetChecker } from '../main/agentDeck.js';
+import {
+  AGENT_HOST_TOKEN_HEADER,
+  newAgentHostToken,
+  removeAgentHostMarker,
+  writeAgentHostMarker,
+} from '../main/agentHost.js';
+import {
+  AGENT_PROTOCOL_VERSION,
+  AgentRequestSchema,
+  applyAgentTransaction,
+  authoredScene,
+  importGaps as importGapsOf,
+  validateDeckIntegrity,
+  type AgentContext,
+  type AgentOperation,
+  type AgentRequest,
+  type AgentResponse,
+} from '../shared/agent.js';
 import { NativeEditRequestSchema, applyNativeEdits, nativeEditContract } from '../shared/nativeEdits.js';
 import { slideCanvas, type Comment, type Deck, type Slide, type SlideElement } from '../shared/deck.js';
 import { commentsAt, commentsOperation, findComment, threadEdits, threadIdOf } from '../shared/comments.js';
-import { capAssetFileName, classifyMediaName, originalDownloadName } from '../shared/media.js';
+import { AUDIO_MIME, capAssetFileName, classifyMediaName, originalDownloadName } from '../shared/media.js';
 import { deckOutline } from '../shared/deckDigest.js';
 import type { AgentPanelState } from '../shared/ipc.js';
 import type { LocalAgentLink, LocalAgentRegistry } from './localAgents.js';
@@ -92,6 +110,13 @@ import { injectWebBridgeRuntime } from '../shared/webBridge.js';
 import { deckAssetListing, restoreTrashedAssets, trashDeckAssets } from './assetTrash.js';
 import { CLIPBOARD_ID, ClipboardStash } from './clipboardStash.js';
 import { checkWebPage } from '../cli/renderSlides.js';
+import { installTutorial } from '../main/tutorial.js';
+import {
+  FEATURES_FILE,
+  SERVER_TUTORIAL_DECK_ID,
+  TUTORIAL_COPY_NAME,
+  type ServerTutorialInfo,
+} from '../shared/tutorial.js';
 import {
   canAccessDeck,
   canEditDeck,
@@ -148,6 +173,7 @@ const MIME: Record<string, string> = {
   '.webp': 'image/webp',
   '.avif': 'image/avif',
   '.svg': 'image/svg+xml',
+  ...AUDIO_MIME,
   '.mp4': 'video/mp4',
   '.mov': 'video/quicktime',
   '.qt': 'video/quicktime',
@@ -395,6 +421,13 @@ export interface CollabServerOptions {
    * listener (`host`/`port`) stays as it is, for the machine itself.
    */
   tls?: CollabTlsOptions;
+  /**
+   * The shipped tutorial deck (`resources/tutorial`), to offer everyone a
+   * read-only copy of at `SERVER_TUTORIAL_DECK_ID` and a "Make my own copy"
+   * of it. Absent — every test and every hosted desktop session — means no
+   * tutorial at all. Ignored with `hostedDeckId`.
+   */
+  tutorialDir?: string;
 }
 
 export interface CollabTlsOptions {
@@ -431,6 +464,25 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
   const hostedDeckId = options.hostedDeckId;
   const agentMode = Boolean(options.agentMode);
   const localAgents = options.localAgents;
+  /**
+   * The shared tutorial: the shipped deck, rewritten at `<root>/~tutorial`
+   * whenever a new release ships a different one. It is read-only for
+   * everyone, the admin and agents included (`deckRoleOf`), never listed,
+   * and never moved, renamed, shared or trashed; a person who wants to try
+   * the steps makes their own copy (`/api/tutorial/copy`).
+   */
+  let tutorialSource: string | null = null;
+  if (options.tutorialDir && !hostedDeckId) {
+    try {
+      await installTutorial(options.tutorialDir, join(rootDir, SERVER_TUTORIAL_DECK_ID), { mode: 'replace' });
+      tutorialSource = resolve(options.tutorialDir);
+    } catch (error) {
+      console.warn(`  no tutorial: could not install ${options.tutorialDir}: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+  const tutorialInfo: ServerTutorialInfo | null = tutorialSource
+    ? { deckId: SERVER_TUTORIAL_DECK_ID, featuresPath: `/tutorial/${FEATURES_FILE}` }
+    : null;
   /**
    * The wire copy of oversized video. Deck assets are whatever the author
    * had — 26 Mbit/s screen recordings, 100 MB exports — and no amount of
@@ -737,6 +789,8 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
     /** Present only with access control on. */
     owner?: string;
     visibility?: 'public' | 'private';
+    /** What `visibility: "public"` grants everyone else. */
+    publicRole?: 'edit' | 'view';
     canManage?: boolean;
     sharedWithMe?: boolean;
     role?: DeckRole;
@@ -826,6 +880,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       if (!role) return null;
       listed.owner = access.owner;
       listed.visibility = access.visibility;
+      listed.publicRole = access.publicRole;
       listed.canManage = canManageDeck(identity.login, access, accessControl);
       listed.sharedWithMe = access.sharedWith.some((share) => share.login === identity.login);
       listed.role = role;
@@ -865,6 +920,8 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       if (!entry.isDirectory()) continue;
       const childId = relative ? `${relative}/${entry.name}` : entry.name;
       const childDir = join(rootDir, childId);
+      // Offered by its own entry (`/api/tutorial`), not as somebody's deck.
+      if (childId === SERVER_TUTORIAL_DECK_ID) continue;
       if (isDeckDir(childDir)) {
         if (hostedDeckId && childId !== hostedDeckId) continue;
         const listed = await deckListEntry(childId, childDir, identity);
@@ -1103,6 +1160,15 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
 
   /** This identity's role on the deck, or null when it may not open it. */
   async function deckRoleOf(identity: Identity | null, deckId: string): Promise<DeckRole | null> {
+    // The shared tutorial is everyone's and nobody's to change: view-only
+    // here is what every write route, the WebSocket and the editor shell's
+    // redirect to the presentation page already honour.
+    if (deckId === SERVER_TUTORIAL_DECK_ID) {
+      if (!tutorialInfo) return null;
+      return accessControl && (!identity || identity.linkTokens || isGuest(identity, accessControl))
+        ? null
+        : 'view';
+    }
     if (!accessControl) return 'owner';
     if (!identity) return null;
     let deckDir: string;
@@ -1150,7 +1216,9 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
     if (!isDeckDir(deckDir)) return;
     await withDeckAccessLock(deckDir, async () => {
       const access = await readDeckAccess(deckDir, accessControl);
-      if (!access.link || !sameSecret(access.link.token, invite)) return;
+      // Anonymous "view without signing in" tokens (5802) must NEVER redeem
+      // into a persistent named viewer grant on 5801.
+      if (!access.link || access.link.anyone || !sameSecret(access.link.token, invite)) return;
       if (deckRoleFor(identity, access, accessControl)) return;
       await writeDeckAccess(deckDir, {
         ...access,
@@ -1348,16 +1416,16 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       announcedSrcs: new Set(),
     };
     session.watch({
-      onExternalDeck: (deck, seq) => broadcast(room, {
-        kind: 'deck',
+      // A change somebody wrote to deck.json, merged into the live deck: an
+      // ordinary transaction for every client, so an edit one has not had
+      // confirmed yet, or is still typing, survives it.
+      onExternalOps: (ops, seq, txnId, label) => broadcast(room, {
+        kind: 'txn',
         seq,
-        deck,
-        reason: options.agentMode ? 'agent-edit' : 'external-edit',
-        ...(options.agentMode
-          ? {
-              label: 'The Agent updated the deck through its file-based authoring workspace.',
-            }
-          : {}),
+        txnId,
+        byClientId: options.agentMode ? 'agent-http' : 'disk',
+        label: options.agentMode ? 'The Agent updated the deck through its file-based authoring workspace.' : label,
+        ops,
       }),
       onExternalTheme: (css) => broadcast(room, { kind: 'theme', css, byClientId: '' }),
     });
@@ -1466,12 +1534,28 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
     ...(bridge && bridge.clientId !== 'http' ? { clientId: bridge.clientId } : {}),
     ...(participant ? { agentFor: participant } : {}),
   });
-  const publishAgentPresence = (room: Room, slideId: string): void => {
+  /**
+   * Show which slide an agent is looking at. A person's bridge already has a
+   * ⚙ chip of its own (its socket), so that chip moves rather than a second
+   * one appearing beside it. Without such a socket the server shows one
+   * stand-in chip, marked as an agent and, with --access, named after whose
+   * agent it is — never the bridge's generic "Your agent", which every other
+   * person in the deck would read as somebody called "YA".
+   */
+  const publishAgentPresence = (room: Room, slideId: string, identity: Identity | null): void => {
     if (!agentMode && !sharedAgent) return;
+    const bridge = [...room.peers.values()].find((peer) => peer.greeted && peer.agentFor
+      && (!accessControl || peer.identity?.login === identity?.login));
+    if (bridge) {
+      bridge.state = { ...bridge.state, activeSlideId: slideId, selectedSlideIds: [slideId] };
+      broadcast(room, { kind: 'presence', state: bridge.state });
+      return;
+    }
     room.agentPresence = {
       clientId: 'agent-http',
-      name: sharedAgent?.name ?? 'Agent',
+      name: identity ? `${identity.name} · agent` : sharedAgent?.name ?? 'Agent',
       color: PALETTE[0],
+      agent: true,
       activeSlideId: slideId,
       selectedSlideIds: [slideId],
       selectedElementIds: [],
@@ -1662,6 +1746,224 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
     }
     return browserProbe.problem;
   };
+
+  /**
+   * Compile an authoring page against a room's live deck and apply what it
+   * changed as one transaction: the bridge's save of an `edit/` page, and
+   * `slide-agent apply --html` on a deck this server hosts. `after` takes a
+   * slide id or a 1-based number, `0` meaning first; absent, new slides go
+   * last.
+   */
+  /**
+   * `slide-agent` on this machine, for a deck under this server's root
+   * (main/agentHost.ts): the agent request protocol the desktop editor
+   * answers through files, answered here against the live session, so an
+   * agent's change is a transaction like anybody's and never a deck.json
+   * written beside the server.
+   */
+  const agentHost = options.hostedDeckId ? null : { token: newAgentHostToken(), sessionId: randomUUID() };
+
+  /** What the agent sees of a hosted deck: the live deck and what its person has selected. */
+  function hostedAgentContext(room: Room): AgentContext {
+    const deck = room.session.deck;
+    // The person the agent works for: the admin when there is one, otherwise
+    // whoever joined last, among those who may edit.
+    const editors = [...room.peers.values()].filter((peer) => peer.canEdit && peer.greeted);
+    const owner = editors.find((peer) => accessControl && peer.identity?.login === accessControl.admin)
+      ?? editors.at(-1);
+    const slideIds = new Set(deck.slides.map((slide) => slide.id));
+    const selectedSlideIds = new Set((owner?.state.selectedSlideIds ?? []).filter((id) => slideIds.has(id)));
+    const selectedElementIds = new Set(owner?.state.selectedElementIds ?? []);
+    const activeSlideId = owner?.state.activeSlideId && slideIds.has(owner.state.activeSlideId)
+      ? owner.state.activeSlideId
+      : deck.slides[0]?.id ?? null;
+    return {
+      version: AGENT_PROTOCOL_VERSION,
+      live: true,
+      sessionId: agentHost?.sessionId ?? '',
+      pid: process.pid,
+      updatedAt: new Date().toISOString(),
+      deckPath: room.session.dir,
+      deckRevision: deckRevision(deck),
+      activeSlideId,
+      activeSlideIndex: Math.max(0, deck.slides.findIndex((slide) => slide.id === activeSlideId)),
+      selectedSlideIds: [...selectedSlideIds],
+      selectedElementIds: [...selectedElementIds],
+      scenes: deck.slides.map((slide, index) =>
+        authoredScene(deck, slide, index, selectedSlideIds, selectedElementIds, activeSlideId)),
+    };
+  }
+
+  async function answerAgentRequest(deckId: string, agentRequest: AgentRequest, identity: Identity | null): Promise<AgentResponse> {
+    const room = await getRoom(deckId);
+    const reply = { version: AGENT_PROTOCOL_VERSION, id: agentRequest.id };
+    const author = httpAuthor(identity, { name: 'slide-agent' });
+    if (agentRequest.kind === 'dom') {
+      return {
+        ...reply, status: 'error', revision: deckRevision(room.session.deck),
+        message: 'The live DOM is only available in the desktop editor. Use plain inspect, or render a PNG.',
+      };
+    }
+    if (agentRequest.kind === 'htmlSync') {
+      const synced = await syncPageIntoRoom(deckId, agentRequest.contents, {
+        after: agentRequest.after === undefined ? undefined : agentRequest.after ?? '0',
+        label: agentRequest.label,
+        agentSession: null,
+        identity,
+        author,
+      });
+      if (synced.status !== 200) {
+        return {
+          ...reply, status: synced.status === 409 ? 'conflict' : 'error', revision: deckRevision(room.session.deck),
+          message: String(synced.body.error ?? 'the page could not be applied'),
+        };
+      }
+      return { ...reply, status: 'applied', revision: String(synced.body.revision), payload: synced.body };
+    }
+    const current = deckRevision(room.session.deck);
+    if (agentRequest.transaction.expectedRevision !== current) {
+      return {
+        ...reply, status: 'conflict', revision: current,
+        message: 'The deck changed since that revision was read; re-read it and try again.',
+      };
+    }
+    try {
+      // Strict first, as the editor does; the session applies the same
+      // operations leniently, and every client replays them.
+      const next = applyAgentTransaction(room.session.deck, agentRequest.transaction);
+      const errors = validateDeckIntegrity(next, await assetChecker(room.session.dir));
+      if (errors.length > 0) throw new Error(errors.join('\n'));
+    } catch (error) {
+      return { ...reply, status: 'error', revision: current, message: error instanceof Error ? error.message : String(error) };
+    }
+    const label = agentRequest.transaction.label.trim().slice(0, 200) || 'Agent edit';
+    const ops = agentRequest.transaction.operations;
+    const txnId = `agent-host-${randomUUID()}`;
+    const applied = room.session.applyOps(ops, { label, txnId, author });
+    broadcast(room, { kind: 'txn', seq: applied.seq, txnId, byClientId: 'agent-http', label, ops });
+    if (applied.skipped.length > 0) {
+      return {
+        ...reply, status: 'error', revision: deckRevision(applied.deck),
+        message: `Applied, but ${applied.skipped.length} operation(s) were skipped: ${applied.skipped.map((skip) => skip.reason).join('; ')}`,
+      };
+    }
+    return { ...reply, status: 'applied', revision: deckRevision(applied.deck) };
+  }
+
+  async function syncPageIntoRoom(
+    deckId: string,
+    html: string,
+    options: {
+      after?: string;
+      label?: string;
+      agentSession: string | null;
+      identity: Identity | null;
+      /** Who the change is attributed to; the bridge's agent by default. */
+      author?: EditAuthor;
+    },
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const result = (status: number, body: Record<string, unknown>) => ({ status, body });
+    const startedAt = Date.now();
+    const room = await getRoom(deckId);
+    const deck = room.session.deck;
+    const scope = htmlSlideScope(html);
+    // New slides go last unless `--after` names a slide (id or 1-based
+    // number); `--after 0` puts them first.
+    const afterRef = options.after?.trim();
+    let after: string | null = deck.slides.at(-1)?.id ?? null;
+    if (afterRef) {
+      const anchor = insertionAnchor(deck, afterRef);
+      if (anchor === undefined) return result(404, { error: `no slide ${afterRef}` });
+      after = anchor;
+    }
+    const target: HttpHtmlDraft['target'] = scope
+      ? { mode: 'replace', slideIds: scope }
+      : { mode: 'insert', afterSlideId: after };
+    const compiledDraft = await compileHtmlDraft(deckId, room, html, target, options.agentSession, startedAt);
+    if ('error' in compiledDraft) return result(400, { error: compiledDraft.error });
+    // People keep editing while a page compiles, and that is fine: the
+    // browser's layout depends only on the page, the theme and the canvas.
+    // What does depend on the rest of the deck — the ids new slides and
+    // objects are minted, the layout masters — is worked out again below
+    // against the deck as it is now, with nothing awaited between that and
+    // the apply. Answering 409 instead (and only for edits that happened to
+    // land after the compile) made a busy session drop an agent's saves.
+    const themeNow = await loadTheme(room.session.dir, room.session.deck.theme);
+    const live = room.session.deck;
+    if (themeNow !== compiledDraft.compiled.theme
+      || live.canvas.w !== deck.canvas.w || live.canvas.h !== deck.canvas.h) {
+      return result(409, {
+        error: 'the theme or the canvas changed while this page compiled, so its layout is stale; save it again',
+      });
+    }
+    if (afterRef) {
+      const anchor = insertionAnchor(live, afterRef);
+      if (anchor === undefined) return result(404, { error: `no slide ${afterRef}` });
+      after = anchor;
+    } else {
+      after = live.slides.at(-1)?.id ?? null;
+    }
+    // Review state the page cannot carry (notes, skip, comments, non-appear
+    // builds) and dropping replacements that change nothing are both
+    // htmlSyncOperations' job, shared with the desktop editor and the CLI.
+    let operations: AgentOperation[];
+    try {
+      compiledDraft.draft.slides = slidesFromMeasured(live, compiledDraft.compiled.measured);
+      compiledDraft.draft.revision = deckRevision(live);
+      operations = htmlSyncOperations(live, compiledDraft.draft.slides, scope, after,
+        pageBases(compiledDraft.compiled.measured));
+    } catch (error) {
+      return result(400, { error: String(error instanceof Error ? error.message : error) });
+    }
+    const label = options.label?.trim().slice(0, 200)
+      || htmlChangeLabel(html)
+      || htmlSyncHistoryLabel(operations);
+    const changes = htmlSyncSummary(operations);
+    let revision = compiledDraft.draft.revision;
+    if (operations.length > 0) {
+      // Strict validation first, as the editor does before its lenient replay.
+      try {
+        applyAgentTransaction(room.session.deck, { version: 1, expectedRevision: revision, label, operations });
+      } catch (error) {
+        return result(400, { error: String(error instanceof Error ? error.message : error) });
+      }
+      const bridge = options.agentSession ? localAgents?.linked(room.session.dir, options.agentSession) ?? null : null;
+      const txnId = `agent-sync-${randomUUID()}`;
+      const applied = room.session.applyOps(operations, {
+        label, txnId, author: options.author ?? httpAuthor(options.identity, agentAuthor(bridge, options.agentSession)),
+      });
+      revision = deckRevision(applied.deck);
+      broadcast(room, {
+        kind: 'txn', seq: applied.seq, txnId,
+        byClientId: bridge && bridge.clientId !== 'http' ? bridge.clientId : 'agent-http',
+        label, ops: operations,
+        agentChatId: agentChatId(deckId, options.agentSession) ?? undefined,
+      });
+    }
+    return result(200, {
+      status: 'applied',
+      applied: operations.length > 0,
+      revision,
+      changes,
+      slides: compiledDraft.draft.slides.map((slide) => ({
+        id: slide.id,
+        elements: slide.elements.map((element) => ({
+          id: element.id, type: element.type,
+          box: { x: element.x, y: element.y, w: element.w, h: element.h },
+        })),
+      })),
+      overflows: compiledDraft.draft.report.overflows ?? [],
+      // What the page now says its slides are, for the bridge to stamp into
+      // it: the next save of the same page is compared with this.
+      stamp: pageStampOf(compiledDraft.draft.slides),
+      ...(Array.isArray(compiledDraft.draft.report.warnings) && (compiledDraft.draft.report.warnings as unknown[]).length > 0
+        ? { warnings: compiledDraft.draft.report.warnings }
+        : {}),
+      draftId: compiledDraft.draft.id,
+    });
+
+  }
+
 
   /**
    * Compile authored HTML the way every HTML route does — sanitised, measured
@@ -2056,7 +2358,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
               const extension = pin[0] === 'r' ? '.mp4' : extname(absolute).toLowerCase();
               response.writeHead(308, {
                 location: `/media/${pin}${extension}`,
-                'cache-control': 'public, max-age=31536000, immutable',
+                'cache-control': accessControl ? 'private, max-age=31536000, immutable' : 'public, max-age=31536000, immutable',
                 'content-length': '0',
               });
               response.end();
@@ -2085,6 +2387,30 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       return;
     }
 
+    if (path.startsWith('/api/agent-host/')) {
+      const rawToken = request.headers[AGENT_HOST_TOKEN_HEADER];
+      const token = typeof rawToken === 'string' ? rawToken : '';
+      const proxied = throughTunnel(request)
+        || Boolean(request.headers['tailscale-user-login'] || request.headers['x-forwarded-for'] || request.headers['forwarded']);
+      if (!agentHost || proxied || !isLoopbackRequest(request) || !sameSecret(token, agentHost.token)) {
+        return respondJson(response, 403, { error: 'this route is local to the server machine and needs the token in .deckwerk-server.json' });
+      }
+      if (!deckParam) return respondJson(response, 400, { error: 'missing deck' });
+      if (path === '/api/agent-host/context' && request.method === 'GET') {
+        return respondJson(response, 200, hostedAgentContext(await getRoom(deckParam)));
+      }
+      if (path === '/api/agent-host/request' && request.method === 'POST') {
+        let agentRequest: AgentRequest;
+        try {
+          agentRequest = AgentRequestSchema.parse(renameRetiredFields(JSON.parse((await readBody(request)).toString('utf8'))));
+        } catch (error) {
+          return respondJson(response, 400, { error: `not an agent request: ${error instanceof Error ? error.message : String(error)}` });
+        }
+        return respondJson(response, 200, await answerAgentRequest(deckParam, agentRequest, identity));
+      }
+      return respondJson(response, 404, { error: 'not found' });
+    }
+
     // The feature cookbook: every editor capability with a minimal, valid
     // example element. The antidote to agents hand-building what already
     // exists (literal "•" bullets instead of <ul>, equations out of positioned
@@ -2106,6 +2432,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
     }
 
     if (path === '/api/config' && request.method === 'GET') {
+      const guest = Boolean(accessControl && identity && isGuest(identity, accessControl));
       respondJson(response, 200, {
         hosted: Boolean(hostedDeckId),
         deckId: hostedDeckId ?? null,
@@ -2114,6 +2441,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
           user: identity.login,
           name: identity.name,
           admin: identity.login === accessControl.admin,
+          guest,
           // Present only when the request names a deck: what this person may
           // do with that one. The client uses it to label its chrome.
           ...(deckParam ? { deckRole: await deckRoleOf(identity, deckParam) } : {}),
@@ -2124,9 +2452,74 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
           canManageAccount: isHostRequest(request),
           mode: 'local',
         } : null,
-        urls: boundPort === null ? [] : reachableUrls(host, boundPort),
+        urls: guest || boundPort === null ? [] : reachableUrls(host, boundPort),
+        tutorial: guest ? null : tutorialInfo,
       });
       return;
+    }
+
+    // The shared tutorial: where it is, the feature reference agents read
+    // (askAgentPrompt points them here), and a copy of one's own to try it in.
+    if (path === '/api/tutorial' && request.method === 'GET') {
+      if (!tutorialInfo) return respondJson(response, 404, { error: 'this server has no tutorial' });
+      return respondJson(response, 200, tutorialInfo);
+    }
+    if (tutorialInfo && path === tutorialInfo.featuresPath && request.method === 'GET') {
+      let text: string;
+      try {
+        text = await readFile(join(tutorialSource!, FEATURES_FILE), 'utf8');
+      } catch {
+        return respondJson(response, 404, { error: 'no feature reference' });
+      }
+      response.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8', 'cache-control': 'no-cache' });
+      response.end(text);
+      return;
+    }
+    if (path === '/api/tutorial/copy' && request.method === 'POST') {
+      if (!tutorialSource) return respondJson(response, 404, { error: 'this server has no tutorial' });
+      const folder = sanitizeFolderPath(url.searchParams.get('folder') ?? '');
+      if (folder === null) return respondJson(response, 400, { error: 'invalid folder' });
+      if (folder !== '' && (!(await folderVisible(identity, folder)) || isDeckDir(folderDirOf(folder)))) {
+        return respondJson(response, 404, { error: 'no such folder' });
+      }
+      // "DeckWerk tutorial", then "DeckWerk tutorial 2", … — claimed with a
+      // non-recursive mkdir, so two people copying at once get two decks.
+      let id: string | null = null;
+      let name = TUTORIAL_COPY_NAME;
+      let dir = '';
+      for (let n = 1; n <= 200 && !id; n++) {
+        name = n === 1 ? TUTORIAL_COPY_NAME : `${TUTORIAL_COPY_NAME} ${n}`;
+        const candidate = folder ? `${folder}/${name}` : name;
+        try {
+          dir = deckDirOf(candidate);
+        } catch {
+          return respondJson(response, 400, { error: 'the copy would not fit in that folder' });
+        }
+        if (existsSync(dir)) continue;
+        try {
+          await mkdir(dir);
+          id = candidate;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        }
+      }
+      if (!id) return respondJson(response, 409, { error: 'too many copies of the tutorial in that folder' });
+      try {
+        await installTutorial(tutorialSource, dir);
+        const deck = await loadDeck(dir);
+        // The picker shows a deck's title and its folder name as one name.
+        if (deck.title !== name) await saveDeck(dir, { ...deck, title: name });
+      } catch (error) {
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+        return respondJson(response, 500, { error: `could not copy the tutorial: ${error instanceof Error ? error.message : error}` });
+      }
+      // Private to whoever made it, like any new deck.
+      if (accessControl && identity) {
+        await writeDeckAccess(dir, {
+          owner: identity.login, visibility: 'private', sharedWith: [], publicRole: 'edit', link: null,
+        });
+      }
+      return respondJson(response, 200, { id, title: name });
     }
 
     // Removed authoring surface. Agents use slide-agent against a local deck
@@ -2326,9 +2719,15 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
             if (mode === 'anyone' && !options.viewLinks) {
               return respondJson(response, 400, { error: 'this server has no view-link address (--view-port)' });
             }
+            // Switching between 'on' (sign in first) and 'anyone' (no sign-in)
+            // rotates the secret so an anonymous token can never be replayed
+            // as a sign-in invite (or vice versa). Re-saving the same mode
+            // keeps the existing token; 'reset' mints a new one; 'off' retires it.
+            const wantAnyone = mode === 'anyone';
+            const sameMode = access.link !== null && Boolean(access.link.anyone) === wantAnyone;
             next.link = mode === 'off' ? null
               : mode === 'reset' ? { token: newLinkToken(), role: 'view', anyone: access.link?.anyone ?? false }
-                : { token: access.link?.token ?? newLinkToken(), role: 'view', anyone: mode === 'anyone' };
+                : { token: sameMode ? access.link!.token : newLinkToken(), role: 'view', anyone: wantAnyone };
           }
           if (payload.owner !== undefined) {
             // Transferring ownership is an admin act: an owner "giving a deck
@@ -2460,6 +2859,9 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
     if (path === '/api/trash' && request.method === 'POST') {
       const target = url.searchParams.get('path') ?? '';
       if (!splitDeckPath(target)) return respondJson(response, 400, { error: 'missing or invalid path' });
+      if (target === SERVER_TUTORIAL_DECK_ID) {
+        return respondJson(response, 403, { error: 'the tutorial is part of DeckWerk and cannot be deleted' });
+      }
       let dir: string;
       try {
         dir = folderDirOf(target);
@@ -3349,107 +3751,15 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
     if (path === '/api/agent-mirror/sync-html' && request.method === 'POST') {
       if (!localAgents) return respondJson(response, 404, { error: 'local agents are not enabled' });
       if (!deckParam) return respondJson(response, 400, { error: 'missing deck' });
-      const startedAt = Date.now();
       const html = (await readBody(request)).toString('utf8');
       if (!html.trim()) return respondJson(response, 400, { error: 'missing html' });
-      const room = await getRoom(deckParam);
-      const deck = room.session.deck;
-      const scope = htmlSlideScope(html);
-      // New slides go last unless `--after` names a slide (id or 1-based
-      // number); `--after 0` puts them first.
-      const afterRef = url.searchParams.get('after')?.trim();
-      let after: string | null = deck.slides.at(-1)?.id ?? null;
-      if (afterRef) {
-        const anchor = insertionAnchor(deck, afterRef);
-        if (anchor === undefined) return respondJson(response, 404, { error: `no slide ${afterRef}` });
-        after = anchor;
-      }
-      const target: HttpHtmlDraft['target'] = scope
-        ? { mode: 'replace', slideIds: scope }
-        : { mode: 'insert', afterSlideId: after };
-      const compiledDraft = await compileHtmlDraft(deckParam, room, html, target, agentSessionParam, startedAt);
-      if ('error' in compiledDraft) return respondJson(response, 400, { error: compiledDraft.error });
-      // People keep editing while a page compiles, and that is fine: the
-      // browser's layout depends only on the page, the theme and the canvas.
-      // What does depend on the rest of the deck — the ids new slides and
-      // objects are minted, the layout masters — is worked out again below
-      // against the deck as it is now, with nothing awaited between that and
-      // the apply. Answering 409 instead (and only for edits that happened to
-      // land after the compile) made a busy session drop an agent's saves.
-      const themeNow = await loadTheme(room.session.dir, room.session.deck.theme);
-      const live = room.session.deck;
-      if (themeNow !== compiledDraft.compiled.theme
-        || live.canvas.w !== deck.canvas.w || live.canvas.h !== deck.canvas.h) {
-        return respondJson(response, 409, {
-          error: 'the theme or the canvas changed while this page compiled, so its layout is stale; save it again',
-        });
-      }
-      if (afterRef) {
-        const anchor = insertionAnchor(live, afterRef);
-        if (anchor === undefined) return respondJson(response, 404, { error: `no slide ${afterRef}` });
-        after = anchor;
-      } else {
-        after = live.slides.at(-1)?.id ?? null;
-      }
-      // Review state the page cannot carry (notes, skip, comments, non-appear
-      // builds) and dropping replacements that change nothing are both
-      // htmlSyncOperations' job, shared with the desktop editor and the CLI.
-      let operations: AgentOperation[];
-      try {
-        compiledDraft.draft.slides = slidesFromMeasured(live, compiledDraft.compiled.measured);
-        compiledDraft.draft.revision = deckRevision(live);
-        operations = htmlSyncOperations(live, compiledDraft.draft.slides, scope, after,
-          pageBases(compiledDraft.compiled.measured));
-      } catch (error) {
-        return respondJson(response, 400, { error: String(error instanceof Error ? error.message : error) });
-      }
-      const label = url.searchParams.get('label')?.trim().slice(0, 200)
-        || htmlChangeLabel(html)
-        || htmlSyncHistoryLabel(operations);
-      const changes = htmlSyncSummary(operations);
-      let revision = compiledDraft.draft.revision;
-      if (operations.length > 0) {
-        // Strict validation first, as the editor does before its lenient replay.
-        try {
-          applyAgentTransaction(room.session.deck, { version: 1, expectedRevision: revision, label, operations });
-        } catch (error) {
-          return respondJson(response, 400, { error: String(error instanceof Error ? error.message : error) });
-        }
-        const bridge = agentSessionParam ? localAgents.linked(room.session.dir, agentSessionParam) : null;
-        const txnId = `agent-sync-${randomUUID()}`;
-        const applied = room.session.applyOps(operations, {
-          label, txnId, author: httpAuthor(identity, agentAuthor(bridge, agentSessionParam)),
-        });
-        revision = deckRevision(applied.deck);
-        broadcast(room, {
-          kind: 'txn', seq: applied.seq, txnId,
-          byClientId: bridge && bridge.clientId !== 'http' ? bridge.clientId : 'agent-http',
-          label, ops: operations,
-          agentChatId: agentChatId(deckParam, agentSessionParam) ?? undefined,
-        });
-      }
-      respondJson(response, 200, {
-        status: 'applied',
-        applied: operations.length > 0,
-        revision,
-        changes,
-        slides: compiledDraft.draft.slides.map((slide) => ({
-          id: slide.id,
-          elements: slide.elements.map((element) => ({
-            id: element.id, type: element.type,
-            box: { x: element.x, y: element.y, w: element.w, h: element.h },
-          })),
-        })),
-        overflows: compiledDraft.draft.report.overflows ?? [],
-        // What the page now says its slides are, for the bridge to stamp into
-        // it: the next save of the same page is compared with this.
-        stamp: pageStampOf(compiledDraft.draft.slides),
-        ...(Array.isArray(compiledDraft.draft.report.warnings) && (compiledDraft.draft.report.warnings as unknown[]).length > 0
-          ? { warnings: compiledDraft.draft.report.warnings }
-          : {}),
-        draftId: compiledDraft.draft.id,
+      const synced = await syncPageIntoRoom(deckParam, html, {
+        after: url.searchParams.get('after') ?? undefined,
+        label: url.searchParams.get('label') ?? undefined,
+        agentSession: agentSessionParam,
+        identity,
       });
-      return;
+      return respondJson(response, synced.status, synced.body);
     }
 
     if (path === '/api/agent-mirror/file' && (request.method === 'GET' || request.method === 'PUT')) {
@@ -3477,16 +3787,30 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       if (!relative.startsWith('assets/')) {
         return respondJson(response, 400, { error: 'only files under assets/ can be uploaded' });
       }
-      const body = await readBody(request);
-      if (existsSync(absolute)) {
-        const current = await readFile(absolute);
-        if (current.equals(body)) return respondJson(response, 200, { path: relative, status: 'unchanged' });
-        return respondJson(response, 409, { error: `${relative} already exists with different content` });
-      }
+      // Streamed to disk, never buffered (as /api/upload is): a desktop
+      // putting a whole talk on the server sends its clips several at a time,
+      // each hundreds of megabytes. The file lands beside its destination
+      // under a dot-name, which no listing, mirror or download ever shows,
+      // and takes its real name only once it is whole.
       await mkdir(dirname(absolute), { recursive: true });
-      const temporary = `${absolute}.${randomUUID()}.tmp`;
-      await writeFile(temporary, body);
-      await rename(temporary, absolute);
+      const temporary = join(dirname(absolute), `.upload-${randomUUID()}.tmp`);
+      const hash = createHash('sha256');
+      try {
+        await pipeline(request, async function* (source: AsyncIterable<Buffer>) {
+          for await (const chunk of source) {
+            hash.update(chunk);
+            yield chunk;
+          }
+        }, createWriteStream(temporary));
+        if (existsSync(absolute)) {
+          const same = (await sha256OfFile(absolute)) === hash.digest('hex');
+          if (same) return respondJson(response, 200, { path: relative, status: 'unchanged' });
+          return respondJson(response, 409, { error: `${relative} already exists with different content` });
+        }
+        await rename(temporary, absolute);
+      } finally {
+        await rm(temporary, { force: true });
+      }
       prepareArrival(room.session.dir, relative);
       respondJson(response, 200, { path: relative, status: 'written' });
       return;
@@ -4185,7 +4509,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       const room = await getRoom(deckParam);
       const slide = room.session.deck.slides.find((candidate) => candidate.id === slideId);
       if (!slide) return respondJson(response, 404, { error: `no slide ${slideId}` });
-      publishAgentPresence(room, slideId);
+      publishAgentPresence(room, slideId, identity);
       const sc = slideCanvas(room.session.deck, slide);
       const html = slidesToHtml([slide], room.session.deck.canvas, {
         typeCss: PLAYER_TYPE_CSS,
@@ -4217,7 +4541,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       if (index < 0) return respondJson(response, 404, { error: `no slide ${slideId}` });
       // The real-player URL is the point at which the agent declares what it
       // is visually inspecting. Surface that slide in every connected editor.
-      publishAgentPresence(room, slideId);
+      publishAgentPresence(room, slideId, identity);
       respondJson(response, 200, {
         slideId,
         slide: index + 1,
@@ -4301,6 +4625,11 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
         canEdit = role !== 'view';
         canComment = roleMayComment(role);
         if (userDirectory && !identity.linkTokens) void userDirectory.note(identity);
+      }
+      // Read-only for everyone, with or without access control.
+      if (deckId === SERVER_TUTORIAL_DECK_ID) {
+        canEdit = false;
+        canComment = false;
       }
       // A rename of this very deck may be landing right now; let it, then
       // look at what is on disk. A missing deck is answered here rather than
@@ -4388,7 +4717,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       if (room.relocating) return;
 
       if (message.kind === 'hello') {
-        if (message.agentFor && localAgents) {
+        if (message.agentFor && localAgents && !identity?.linkTokens) {
           // A bridge speaks for exactly one browser participant. With access
           // control on, that participant must already be — or become — the
           // same tailnet login; anybody else's agent is refused.
@@ -4400,7 +4729,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
           if (identity) room.participantLogins.set(message.agentFor, identity.login);
           peer.agentFor = message.agentFor;
           peer.state.agent = true;
-        } else if (message.participant) {
+        } else if (message.participant && !identity?.linkTokens) {
           peer.state.participant = message.participant;
           if (identity) {
             const owner = room.participantLogins.get(message.participant);
@@ -4411,7 +4740,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
             room.participantLogins.set(message.participant, identity.login);
           }
         }
-        if (message.presenting) peer.state.presenting = true;
+        if (message.presenting && !identity?.linkTokens) peer.state.presenting = true;
         if (message.device) peer.state.device = message.device;
         room.guestCounter += 1;
         // With access control on, presence carries the authenticated identity —
@@ -4517,7 +4846,9 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
           return;
         case 'remote-offer': {
           // Only a presentation offers its remote, and only to a person.
+          // Anonymous link-viewer sockets never participate in remote control.
           const target = room.peers.get(message.to);
+          if (peer.identity?.linkTokens || target?.identity?.linkTokens) return;
           if (!peer.state.presenting || !target?.greeted || target === peer
             || target.agentFor || target.state.agent || target.state.presenting) return;
           let offered = room.remotes.get(clientId);
@@ -4552,6 +4883,34 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
         case 'remote-end':
           endRemote(room, clientId, message.to);
           return;
+        case 'remote-request': {
+          // A person's own page asks; a presentation, an agent, or an anonymous link viewer never does.
+          if (!peer.greeted || peer.agentFor || peer.state.agent || peer.state.presenting || peer.identity?.linkTokens) return;
+          // One surface of one show: Speaker View and the audience are both
+          // presenting peers, and each would offer its own remote. Exclude
+          // anonymous link viewers BEFORE picking a presenter so they can
+          // never absorb a legitimate remote request.
+          const shows = [...room.peers.entries()].filter(([id, other]) =>
+            id !== clientId && other.greeted && other.state.presenting && !other.identity?.linkTokens);
+          const login = peer.identity?.login;
+          const [presenterId, presenter] = [...shows].reverse()
+            .find(([, other]) => login !== undefined && other.identity?.login === login) ?? shows.at(-1) ?? [];
+          if (!presenterId || !presenter) return;
+          send(presenter, {
+            kind: 'remote-request',
+            from: clientId,
+            name: peer.state.name,
+            ...(peer.state.device === 'phone' ? { device: 'phone' as const } : {}),
+            sameUser: Boolean(
+              accessControl
+              && !peer.identity?.linkTokens
+              && !presenter.identity?.linkTokens
+              && login !== undefined
+              && presenter.identity?.login === login,
+            ),
+          });
+          return;
+        }
       }
     });
 
@@ -4624,6 +4983,24 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
   }
   unsubscribeSharedAgent = sharedAgent?.subscribe(emitSharedAgentState);
   void sweepMedia().catch(() => null);
+  // Announce this server to agents working in the folder it serves, at the
+  // address this machine reaches it on. A listener bound elsewhere is not
+  // reachable over loopback, and then there is nothing to announce.
+  const loopbackHost = host === '0.0.0.0' || host === '::' || host === '' || host === 'localhost'
+    ? '127.0.0.1'
+    : host === '127.0.0.1' || host === '::1' ? host : null;
+  const announced = agentHost && loopbackHost
+    ? await writeAgentHostMarker(rootDir, {
+      version: 1,
+      url: `http://${loopbackHost.includes(':') ? `[${loopbackHost}]` : loopbackHost}:${port}`,
+      token: agentHost.token,
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+    }).then(() => true, (error: unknown) => {
+      console.error(`could not announce the server to agents: ${String(error)}`);
+      return false;
+    })
+    : false;
 
   return {
     port,
@@ -4692,6 +5069,7 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       for (const room of rooms.values()) await room.session.close();
       sharedAgent?.close();
       await userDirectory?.flush();
+      if (announced && agentHost) await removeAgentHostMarker(rootDir, agentHost.token).catch(() => undefined);
     },
   };
 }
@@ -4787,6 +5165,8 @@ const MEDIA_EXTENSION_BY_TYPE: Record<string, string> = {
   'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp',
   'image/avif': '.avif', 'image/svg+xml': '.svg', 'image/heic': '.heic', 'image/heif': '.heif',
   'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/webm': '.webm',
+  'audio/mpeg': '.mp3', 'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a', 'audio/aac': '.aac', 'audio/flac': '.flac', 'audio/ogg': '.ogg',
 };
 
 /**
@@ -4812,8 +5192,13 @@ function sniffMediaExtension(bytes: Uint8Array): string | null {
     if (brand === 'avif') return '.avif';
     if (brand === 'heic' || brand === 'heix' || brand === 'mif1') return '.heic';
     if (brand === 'qt  ') return '.mov';
+    if (brand === 'M4A ') return '.m4a';
     return '.mp4';
   }
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WAVE') return '.wav';
+  if (ascii(0, 3) === 'ID3' || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)) return '.mp3';
+  if (ascii(0, 4) === 'fLaC') return '.flac';
+  if (ascii(0, 4) === 'OggS') return '.ogg';
   if (/^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(ascii(0, Math.min(bytes.length, 256)))) return '.svg';
   return null;
 }
@@ -4946,6 +5331,12 @@ function validateNativeEditSafety(before: Deck, after: Deck, deckDir: string): v
         && /(?:javascript\s*:|@import\b|https?:|data:)/i.test(element.css)) {
         throw new Error(`element ${element.id} CSS contains a blocked external or executable resource`);
       }
+      if (element.type === 'audio') {
+        const old = previous && previous.type === 'audio' ? previous : null;
+        if (element.src !== old?.src) {
+          validateEditedAsset(element.src, deckDir, `element ${element.id} src`);
+        }
+      }
       if (element.type === 'image' || element.type === 'video') {
         const old = previous && (previous.type === 'image' || previous.type === 'video') ? previous : null;
         // Linked media (an https: address) is the one src that is not a deck file.
@@ -4981,7 +5372,7 @@ function validateEditedAsset(src: string | null | undefined, deckDir: string, la
 }
 
 /** Conservative Node-side sanitizer for the HTTP HTML import path. */
-async function sanitizeServerHtml(
+export async function sanitizeServerHtml(
   source: string,
   deckDir: string,
   linkedMedia: ReadonlySet<string> = new Set(),
@@ -4995,13 +5386,18 @@ async function sanitizeServerHtml(
     .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/\s+(?:src|href|poster)\s*=\s*(["'])javascript:[\s\S]*?\1/gi, '');
 
-  html = html.replace(/(src|poster|href)\s*=\s*(["'])(https?:[^"']+)\2/gi, (match, attr: string, _quote: string, url: string) => {
-    if (attr.toLowerCase() === 'href' && /^<a\b/i.test(match)) return match;
-    // The deck's own linked media coming back through the round trip (see
-    // `deckLinkedMedia`); the export escapes `&` in attribute values.
-    if (attr.toLowerCase() !== 'href' && linkedMedia.has(url.replaceAll('&amp;', '&'))) return match;
-    blocked.push(url);
-    return '';
+  html = html.replace(/<([a-z][a-z0-9:-]*)\b([^>]*)>/gi, (_tag, name: string, attrs: string) => {
+    const tagName = name.toLowerCase();
+    const cleaned = attrs.replace(/\s+(src|poster|href)\s*=\s*(["'])(https?:[^"']+)\2/gi, (match, attr: string, _quote: string, url: string) => {
+      // An anchor's href is a clickable link (e.g. Cmd/Ctrl+K), not a fetched asset.
+      if (attr.toLowerCase() === 'href' && tagName === 'a') return match;
+      // The deck's own linked media (<img>/<video> only, never <audio>) coming back
+      // through the round trip; the export escapes `&` in attribute values.
+      if (attr.toLowerCase() !== 'href' && (tagName === 'img' || tagName === 'video') && linkedMedia.has(url.replaceAll('&amp;', '&'))) return match;
+      blocked.push(url);
+      return '';
+    });
+    return `<${name}${cleaned}>`;
   });
   html = html.replace(/@import\s+(?:url\()?\s*['"]?https?:[^;]+;/gi, (match) => {
     blocked.push(match);
@@ -5457,6 +5853,22 @@ const mirrorHashes = new Map<string, { size: number; mtimeMs: number; sha256: st
 
 export interface MirrorFileEntry { path: string; size: number; sha256: string }
 
+/** A file's content hash, read once per size and mtime. */
+async function sha256OfFile(absolute: string, known?: { size: number; mtimeMs: number }): Promise<string> {
+  const info = known ?? await stat(absolute);
+  const cached = mirrorHashes.get(absolute);
+  if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return cached.sha256;
+  const sha256 = await new Promise<string>((resolvePromise, reject) => {
+    const hash = createHash('sha256');
+    createReadStream(absolute)
+      .on('data', (chunk) => hash.update(chunk))
+      .on('error', reject)
+      .on('end', () => resolvePromise(hash.digest('hex')));
+  });
+  mirrorHashes.set(absolute, { size: info.size, mtimeMs: info.mtimeMs, sha256 });
+  return sha256;
+}
+
 async function collectMirrorFiles(deckDir: string, themeFile: string): Promise<MirrorFileEntry[]> {
   // The mirror generates its own brief and helper; the deck's desktop-facing
   // AGENTS.md would send an agent looking for a CLI it does not have.
@@ -5475,21 +5887,7 @@ async function collectMirrorFiles(deckDir: string, themeFile: string): Promise<M
       else if (entry.isFile()) {
         const absolute = join(deckDir, relPath);
         const info = await stat(absolute);
-        const cached = mirrorHashes.get(absolute);
-        let sha256 = cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs
-          ? cached.sha256
-          : null;
-        if (!sha256) {
-          sha256 = await new Promise<string>((resolvePromise, reject) => {
-            const hash = createHash('sha256');
-            createReadStream(absolute)
-              .on('data', (chunk) => hash.update(chunk))
-              .on('error', reject)
-              .on('end', () => resolvePromise(hash.digest('hex')));
-          });
-          mirrorHashes.set(absolute, { size: info.size, mtimeMs: info.mtimeMs, sha256 });
-        }
-        files.push({ path: relPath, size: info.size, sha256 });
+        files.push({ path: relPath, size: info.size, sha256: await sha256OfFile(absolute, info) });
       }
     }
   }
@@ -5810,11 +6208,12 @@ export function defaultClientDir(repoRoot: string): string | undefined {
 }
 
 /** Routes a guest (see isGuest) may not use: anything beyond the decks shared with them. */
-const GUEST_FORBIDDEN_ANY = new Set(['/api/users', '/api/trash', '/api/trash/restore']);
+const GUEST_FORBIDDEN_ANY = new Set(['/api/users', '/api/trash', '/api/trash/restore', '/api/tutorial']);
 const GUEST_FORBIDDEN_WRITES = new Set([
   '/api/decks', '/api/decks/move', '/api/decks/rename',
   '/api/folders', '/api/folders/rename',
   '/api/import-keynote', '/api/import-pptx', '/api/import-deck',
+  '/api/tutorial/copy',
 ]);
 
 /**
@@ -5827,6 +6226,7 @@ const LINK_VIEWER_API = new Set(['/api/config', '/api/capabilities']);
 
 function guestForbidden(path: string, method: string, linkViewer = false): boolean {
   if (GUEST_FORBIDDEN_ANY.has(path)) return true;
+  if (path.startsWith('/tutorial/')) return true;
   if (linkViewer && path.startsWith('/api/') && !LINK_VIEWER_API.has(path)) return true;
   return method !== 'GET' && method !== 'HEAD' && GUEST_FORBIDDEN_WRITES.has(path);
 }
@@ -5915,13 +6315,26 @@ function presentationOps(ops: AgentOperation[]): AgentOperation[] {
 function forLinkViewer(message: ServerMessage): ServerMessage | null {
   switch (message.kind) {
     case 'chat':
+    case 'presence':
+    case 'cursor':
+    case 'peerLeft':
+    case 'remote-request':
+    case 'remote-offer':
+    case 'remote-answer':
+    case 'remote-command':
+    case 'remote-state':
+    case 'remote-end':
       return null;
     case 'welcome':
-      return { ...message, deck: presentationDeck(message.deck), chat: [] };
-    case 'deck':
-      return { ...message, deck: presentationDeck(message.deck) };
-    case 'txn':
-      return { ...message, ops: presentationOps(message.ops) };
+      return { ...message, deck: presentationDeck(message.deck), chat: [], peers: [] };
+    case 'deck': {
+      const { agentChatId: _agentChatId, label: _label, ...rest } = message;
+      return { ...rest, deck: presentationDeck(message.deck) };
+    }
+    case 'txn': {
+      const { agentChatId: _agentChatId, ...rest } = message;
+      return { ...rest, label: 'Update', ops: presentationOps(message.ops) };
+    }
     default:
       return message;
   }

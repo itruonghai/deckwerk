@@ -61,8 +61,8 @@ import { decodeImage } from '../player/imageDecode.js';
 import { DecodedVideoPool, releaseDecodedVideo } from '../player/decodedVideoPool.js';
 import { ungateVideoLoad } from '../player/mediaLoadGate.js';
 import { openSlideLinkInNewTab, slideLinkFromEvent } from '../player/links.js';
-import { expandTimeline } from '@shared/timeline.js';
-import { mapTextOffset, mergeTextHtml } from '@shared/textMerge.js';
+import { expandTimeline, unitClicks } from '@shared/timeline.js';
+import { mergeTextHtml } from '@shared/textMerge.js';
 import {
   BASELINE_RUN_FONT_SIZE, isRelativeFontSize, restoreKatexSourceHtml,
   pastedHtmlHasMedia, sanitizePastedTextHtml, stripFittedFontSize, stripLayoutDeclarations,
@@ -81,12 +81,16 @@ import {
   type InlineTextFormat,
 } from './textFormatting.js';
 import { classifyMediaName, isPendingSrc, makePendingSrc, mediaFileName, pendingToken } from '@shared/media.js';
+import { addAudioClip, AUDIO_BOX } from '@shared/audio.js';
+import { audioOf, audioWindow, patchAudioBody } from '../player/audioRender.js';
 import {
   normalizeParagraphHtml,
   stripStructuralWhitespace,
   paragraphUnits,
   paragraphsToList,
   paragraphsToOrderedList,
+  retagList,
+  clearListMarkerOverrides,
   applyTableColumnWidths,
   pastedTableData,
   LIST_HOLDER_ATTRIBUTE,
@@ -136,6 +140,7 @@ import type { ImportedAsset } from '@shared/ipc.js';
 import { commentFocus, commentHighlightsShown, onCommentHighlightsChange, openComments } from './comments.js';
 import { openThreadCount } from '@shared/comments.js';
 import { reportRenderDivergences } from './renderInvariants.js';
+import { OffSlideText } from './offSlideText.js';
 import { SpellingSession } from './spellcheck.js';
 
 /** A row of the canvas right-click menu. */
@@ -147,6 +152,7 @@ import { isWebBridgeAction } from '@shared/webBridge.js';
 import { reportSelectionViolations } from './selectionInvariants.js';
 import { COMPARE_CHIP_CLASS, compareChip } from './compareChip.js';
 import { KeptSelectionHighlight, TEXT_EDIT_PANEL_CHROME } from './keptSelection.js';
+import { rangeForBookmark, textBookmark, type TextBookmark } from './caretPath.js';
 import { prepareCodeBlocks, syncCodeBody } from '../player/codeRender.js';
 import { CODE_EDIT_CHROME, CodeEditor } from './codeEditing.js';
 import { CODE_LINE_HEIGHT, CODE_PADDING_EM, describeLines, isLineBuild } from '@shared/codeBlocks.js';
@@ -162,6 +168,7 @@ import {
   spacingGuides,
 } from './snapping.js';
 import { sameSlideDrawing, type EditorStore } from './store.js';
+import { deleteTableRows, insertTableRow } from './tableRows.js';
 
 export type TableSelection = {
   elementId: string;
@@ -179,6 +186,8 @@ export type TableSelection = {
 type TableBorderEdge = 'top' | 'right' | 'bottom' | 'left';
 export type TableBorderPreset = 'none' | 'vertical' | 'horizontal';
 export type TableBorderSettings = { color: string; width: number; drawing: boolean };
+/** A block property the selected paragraphs share (null: none declares it), or mixed. */
+export type SelectionBlockValue = { mixed: boolean; value: number | null };
 
 /**
  * The editing surface: the slide rendered by the player, with an interaction
@@ -484,6 +493,30 @@ function deleteSentinels(texts: Iterable<Text>): void {
   }
 }
 
+/**
+ * Keep a pending run's sentinel in a text node of its own, apart from what is
+ * typed into the run.
+ *
+ * The caret of a pending run sits just before the sentinel, so each typed
+ * character lands in the sentinel's text node, right in front of it. Safari
+ * shapes a text node with Core Text, which folds an invisible U+2060 into the
+ * cluster of the letter before it, and WebKit draws a caret inside a cluster
+ * an even share of its width along: the caret stood in the middle of the
+ * letter just typed (Cmd+I, type, Cmd+I, type -- Nov 2026). Text in different
+ * nodes is never shaped together, so a sentinel alone in its node is a
+ * zero-width cluster of its own. Chromium shapes it apart either way.
+ */
+function isolateTypingSentinel(selection: Selection | null): void {
+  const node = selection?.rangeCount ? selection.getRangeAt(0).startContainer : null;
+  if (!(node instanceof Text) || !node.parentElement?.closest('[data-editor-typing-style]')) return;
+  const at = node.data.indexOf(TYPING_STYLE_SENTINEL);
+  if (at < 0 || node.data === TYPING_STYLE_SENTINEL) return;
+  // splitText moves a live caret past the split point into the new node and
+  // leaves one at it where it was, so the caret keeps its place.
+  const sentinel = at > 0 ? node.splitText(at) : node;
+  if (sentinel.data.length > TYPING_STYLE_SENTINEL.length) sentinel.splitText(TYPING_STYLE_SENTINEL.length);
+}
+
 function textNodesIn(root: Node): Text[] {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const texts: Text[] = [];
@@ -627,6 +660,19 @@ function relativeRunFontSize(text: Text, root: HTMLElement): string | null {
 function leafTextBlocks(root: HTMLElement): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>('p, li, div')]
     .filter((block) => !block.querySelector('p, li, div'));
+}
+
+/**
+ * What the selected paragraphs declare for one block property, NaN where a
+ * paragraph declares nothing. A paragraph spaced 2 beside one that follows
+ * the box is mixed, not "follows the box": reported as the latter, the field
+ * showed the 2 it computed at the caret, and typing 2 there changed nothing,
+ * so the plain paragraph never took it (nightly seed 20261031).
+ */
+function sharedBlockValue(values: number[]): SelectionBlockValue {
+  const declared = values.map((value) => (Number.isFinite(value) ? value : null));
+  const mixed = !declared.every((value) => value === declared[0]);
+  return { mixed, value: mixed ? null : declared[0] };
 }
 
 /**
@@ -932,6 +978,8 @@ export class EditorCanvas {
   private stage: HTMLElement;
   private slideLayer: HTMLElement;
   private overlay: HTMLElement;
+  /** Off-slide text recoloured to read on the pasteboard; see offSlideText.ts. */
+  private offSlideText: OffSlideText;
   /** The comparison chip last drawn in the overlay (compareChip.ts). */
   private compareChipNode: HTMLElement | null = null;
   private zoomInput: HTMLInputElement;
@@ -1049,7 +1097,7 @@ export class EditorCanvas {
   /** Re-enter this edit after a rebuild that was forced mid-session. */
   private pendingEditReentry: {
     elementId: string;
-    offsets: { start: number; end: number } | null;
+    bookmark: TextBookmark | null;
   } | null = null;
   /**
    * What a discarded session reverts to: the session-start html, moved
@@ -1159,6 +1207,10 @@ export class EditorCanvas {
    */
   private maskingId: string | null = null;
   private buildBadgesVisible = false;
+  /** Objects lit up from the Build panel while their builds are pointed at there. */
+  private buildHighlight: string[] | null = null;
+  /** The object last reported under the pointer to `onBuildHover`. */
+  private buildHoverId: string | null = null;
   /** The Build panel's preview, laid over the slide while it plays; see beginPlayback. */
   private playback: { shield: HTMLElement; frame: HTMLElement } | null = null;
   /** The crop as it was when the current mask drag began. */
@@ -1207,6 +1259,11 @@ export class EditorCanvas {
   onUndoRequest?: (redo: boolean) => void;
   /** Cmd/Ctrl+K while editing text: the shell opens the link dialog (textLinkDialog.ts). */
   onTextLinkRequest?: () => void;
+  /**
+   * While the Build tab is open: the object under the pointer whenever it
+   * changes (null off every object), so the panel can light up its builds.
+   */
+  onBuildHover?: (elementId: string | null) => void;
   /** Pointer position in slide space on every move, null on leave. For presence. */
   onPointerSample?: (point: { x: number; y: number } | null) => void;
   /** Fired after the stage scale/placement recomputes. For presence overlays. */
@@ -1241,7 +1298,8 @@ export class EditorCanvas {
     this.slideLayer.className = 'slide-layer';
     this.overlay = document.createElement('div');
     this.overlay.className = 'overlay-layer';
-    this.stage.append(this.slideLayer, this.overlay);
+    this.offSlideText = new OffSlideText(this.slideLayer, this.host);
+    this.stage.append(this.slideLayer, this.offSlideText.layer, this.overlay);
     this.zoomControls = this.createZoomControls();
     this.zoomInput = this.zoomControls.querySelector<HTMLInputElement>('.zoom-value')!;
     this.host.replaceChildren(this.stage, this.zoomControls);
@@ -1413,7 +1471,7 @@ export class EditorCanvas {
     if (this.editingId) {
       this.pendingEditReentry = {
         elementId: this.editingId,
-        offsets: this.editingSelectionOffsets(),
+        bookmark: this.editingSelectionBookmark(),
       };
       if (this.finishTextEdit) this.finishTextEdit(true);
       else this.commitTextEdit();
@@ -1494,8 +1552,11 @@ export class EditorCanvas {
     const el = slide?.elements.find((candidate) => candidate.id === pending.elementId);
     if (!el || (el.type !== 'text' && el.type !== 'html')) return;
     this.beginTextEdit(pending.elementId);
-    if (this.editingId === pending.elementId && pending.offsets) {
-      this.restoreEditingSelection(pending.offsets);
+    if (this.editingId === pending.elementId && pending.bookmark) {
+      const body = this.slideLayer.querySelector<HTMLElement>(
+        `[data-element-id="${CSS.escape(pending.elementId)}"] .text-content`,
+      );
+      if (body) this.restoreTextBookmark(body, pending.bookmark);
     }
   }
 
@@ -1698,6 +1759,18 @@ export class EditorCanvas {
   }
 
   /**
+   * Draw the slide again from nothing. For files that arrived after the slide
+   * was drawn without them (a collaborator's new picture reaching this
+   * machine's copy of a server deck): an unchanged slide is otherwise never
+   * rebuilt, so its broken picture would stay broken.
+   */
+  forceRedraw(): void {
+    this.renderedSlide = null;
+    this.renderedSlideIndex = null;
+    this.render();
+  }
+
+  /**
    * Move paused clips onto the variant the server now names for them.
    *
    * A clip's streaming version can land while the canvas shows its original:
@@ -1841,7 +1914,12 @@ export class EditorCanvas {
    * the other person's words. Either way the caret is carried through the
    * change by what was inserted or removed before it, not left at the same
    * numeric offset, which dropped the next keystrokes into the middle of the
-   * other person's word.
+   * other person's word — and by the block it is in (caretPath.ts), so it
+   * stays in its own bullet, an empty one included.
+   *
+   * Html that differs from the sync point only in how it is spelled (this
+   * session's own push coming back normalised, a tool re-serialising the
+   * box) changes nothing here: the live DOM is not touched at all.
    */
   private adoptRemoteEditedHtml(
     el: SlideElement & { type: 'text' | 'html' },
@@ -1869,29 +1947,28 @@ export class EditorCanvas {
       this.textEditStoreBase = el.html;
       return;
     }
-    const remote = local === domBase ? null : editingFormOf(el.html);
+    const incoming = editingFormOf(el.html);
+    if (incoming === domBase || incoming === editingFormOf(this.textEditStoreBase)) {
+      // The same content in another spelling — this session's own commit
+      // echoed back through the server, normalised on the way. The live DOM
+      // and the caret in it already are that content: nothing to do.
+      this.textEditStoreBase = el.html;
+      return;
+    }
+    const remote = local === domBase ? null : incoming;
     const merged = remote === null ? null : mergeTextHtml(domBase, remote, local);
     if (merged !== local) {
+      // Carried by block and offset within it, not by one flat offset: a
+      // flat offset cannot tell an empty bullet from the end of the bullet
+      // above or the start of the one below, and the caret jumped there.
       const range = this.activeTextRange(body);
-      const offsets = range ? this.textOffsetsForRange(body, range) : null;
-      // Flat text offsets cannot tell the end of one paragraph from the start
-      // of the next; a caret that sat at the end of its text stays there.
-      const affinity = range?.collapsed && range.startContainer instanceof Text
-        && range.startOffset > 0 && range.startOffset === range.startContainer.data.length
-        ? 'backward' : 'forward';
-      const before = body.textContent ?? '';
+      const bookmark = range ? textBookmark(body, TEXT_BLOCKS, range) : null;
       // A peer can send legacy generated KaTeX just as the session can start
       // with it; keep the live editing surface in authored delimiter form.
       body.innerHTML = merged === null
         ? normalizeParagraphHtml(restoreKatexSourceHtml(el.html), true)
         : normalizeParagraphHtml(merged, true);
-      if (offsets) {
-        const after = body.textContent ?? '';
-        this.restoreTextRange(body, {
-          start: mapTextOffset(before, after, offsets.start),
-          end: mapTextOffset(before, after, offsets.end),
-        }, affinity);
-      }
+      if (bookmark) this.restoreTextBookmark(body, bookmark);
     }
     this.textEditStoreBase = el.html;
     if (remote === null) {
@@ -1936,6 +2013,10 @@ export class EditorCanvas {
         const video = node.querySelector<HTMLVideoElement>('video');
         if (video) applyVideoPlaybackState(video, el, resolve);
       }
+      if (el.type === 'audio') {
+        const body = node.querySelector<HTMLElement>(':scope > .audio-body');
+        if (body) patchAudioBody(body, el, { resolveSrc: resolve.resolveSrc, live: false });
+      }
 
       // A shape's drawing is sized by its own viewBox, so the wrapper's new
       // box is not enough: rebuild the SVG for the current geometry.
@@ -1947,6 +2028,8 @@ export class EditorCanvas {
 
   /** Is a video currently playing on the canvas? */
   isPlaying(elementId: string): boolean {
+    const audio = audioOf(this.slideLayer.querySelector(`[data-element-id="${CSS.escape(elementId)}"]`));
+    if (audio) return !audio.paused;
     const video = this.videoNode(elementId);
     return video !== null && !video.paused;
   }
@@ -1955,7 +2038,36 @@ export class EditorCanvas {
    * Play or pause a video in place on the editing canvas, so a clip can be
    * checked without leaving the editor or entering presentation mode.
    */
+  /** Listen to an audio clip from the inspector, within its trim, at its speed. */
+  private toggleAudio(elementId: string, audio: HTMLAudioElement): boolean {
+    if (!audio.paused) {
+      audio.pause();
+      return false;
+    }
+    const { start, end } = audioWindow(audio);
+    if (audio.ended || audio.currentTime < start || (Number.isFinite(end) && audio.currentTime >= end - 0.03)) {
+      audio.currentTime = start;
+    }
+    if (!audio.dataset.trimWatch) {
+      audio.dataset.trimWatch = '1';
+      audio.addEventListener('timeupdate', () => {
+        const cur = this.store.slide?.elements.find((e) => e.id === elementId);
+        if (cur?.type !== 'audio' || audio.paused) return;
+        const window = audioWindow(audio);
+        if (Number.isFinite(window.end) && audio.currentTime >= window.end - 0.03) {
+          if (cur.loop) audio.currentTime = window.start;
+          else audio.pause();
+        }
+      });
+    }
+    audio.preload = 'auto';
+    void audio.play().catch(() => {});
+    return true;
+  }
+
   toggleVideo(elementId: string): boolean {
+    const audio = audioOf(this.slideLayer.querySelector(`[data-element-id="${CSS.escape(elementId)}"]`));
+    if (audio) return this.toggleAudio(elementId, audio);
     const video = this.videoNode(elementId);
     if (!video) return false;
     if (video.paused) {
@@ -2466,10 +2578,15 @@ export class EditorCanvas {
     elements = this.codeEditor.liveElements(elements);
     const frag = document.createDocumentFragment();
 
-    // While the Build tab is open, number every element a build entry touches
-    // so the cards in the panel can be matched to objects on the slide.
+    // While the Build tab is open, mark every element a build entry touches
+    // with the clicks it builds on (0: as the slide appears), so the panel's
+    // click pills can be matched to objects on the slide. While builds are
+    // pointed at in the panel, everything but their objects dims.
     if (this.buildBadgesVisible) {
       const slide = this.store.get().deck.slides[this.store.get().slideIndex];
+      const lit = this.buildHighlight;
+      if (lit) frag.appendChild(this.buildHighlightVeil(deck, slide, elements.filter((el) => lit.includes(el.id))));
+      const clicks = slide ? unitClicks(slide) : [];
       const numbersByElement = new Map<string, number[]>();
       // By-paragraph reveals get one badge per paragraph, pinned to the
       // paragraph's own line so each number matches its row in the panel.
@@ -2479,21 +2596,22 @@ export class EditorCanvas {
       (slide ? expandTimeline(slide) : []).forEach((unit, i) => {
         if (slide && unit.action.lines && isLineBuild(unit, slide)) {
           const list = lineNumbers.get(unit.action.target) ?? [];
-          list.push({ line: Number.parseInt(unit.action.lines, 10), num: i + 1 });
+          list.push({ line: Number.parseInt(unit.action.lines, 10), num: clicks[i] });
           lineNumbers.set(unit.action.target, list);
         } else if (unit.part !== null) {
           const list = paragraphNumbers.get(unit.action.target) ?? [];
-          list.push({ part: unit.part, num: i + 1 });
+          list.push({ part: unit.part, num: clicks[i] });
           paragraphNumbers.set(unit.action.target, list);
         } else {
           const list = numbersByElement.get(unit.action.target) ?? [];
-          list.push(i + 1);
+          if (!list.includes(clicks[i])) list.push(clicks[i]);
           numbersByElement.set(unit.action.target, list);
         }
       });
-      const makeBadge = (text: string, x: number, y: number) => {
+      const makeBadge = (elementId: string, text: string, x: number, y: number) => {
         const badge = document.createElement('div');
         badge.className = 'build-badge';
+        if (lit && !lit.includes(elementId)) badge.classList.add('dimmed');
         badge.textContent = text;
         badge.style.left = `${x}px`;
         badge.style.top = `${y}px`;
@@ -2503,15 +2621,16 @@ export class EditorCanvas {
       const stageRect = this.stage.getBoundingClientRect();
       for (const el of elements) {
         const numbers = numbersByElement.get(el.id);
-        if (numbers) makeBadge(numbers.join(','), el.x + el.w, el.y);
+        if (numbers) makeBadge(el.id, numbers.join(','), el.x + el.w, el.y);
         const lineBuilds = lineNumbers.get(el.id);
         if (lineBuilds) {
           // Builds on the same line share one badge, as an object's do.
           const byLine = new Map<number, number[]>();
           for (const { line, num } of lineBuilds) byLine.set(line, [...(byLine.get(line) ?? []), num]);
           for (const [line, nums] of byLine) {
+            const distinct = [...new Set(nums)];
             const box = this.codeLineBox(el, line, line, stageRect);
-            makeBadge(nums.join(','), el.x + el.w, (box?.top ?? el.y) + 9);
+            makeBadge(el.id, distinct.join(','), el.x + el.w, (box?.top ?? el.y) + 9);
           }
         }
         const parts = paragraphNumbers.get(el.id);
@@ -2525,7 +2644,7 @@ export class EditorCanvas {
           const y = rect && rect.height > 0
             ? (rect.top - stageRect.top) / this.scale
             : el.y + part * 24;
-          makeBadge(String(num), el.x + el.w, y + 9);
+          makeBadge(el.id, String(num), el.x + el.w, y + 9);
         }
       }
     }
@@ -2891,6 +3010,7 @@ export class EditorCanvas {
       if (this.drag.kind === 'none') this.setRotationModifier(commandModifier(ev));
       this.onPointerMove(ev);
     });
+    this.host.addEventListener('pointerleave', () => this.reportBuildHover(null));
     // Safari can deliver compatibility mouse motion without a corresponding
     // pointermove while the trackpad is hovering (not dragging). Keep remote
     // cursors live from that stream too. Browsers which deliver both are
@@ -3230,7 +3350,7 @@ export class EditorCanvas {
         ? { elementId: hit.id, clientX: ev.clientX, clientY: ev.clientY, selectWord: secondClick }
         : null;
       this.pendingMediaToggle = secondClick && !ev.shiftKey
-        && (hit.type === 'video' || hit.type === 'web' || hit.type === 'image' || hit.type === 'code')
+        && (hit.type === 'video' || hit.type === 'audio' || hit.type === 'web' || hit.type === 'image' || hit.type === 'code')
         ? hit.id
         : null;
       this.pendingCodePoint = hit.type === 'code' ? { clientX: ev.clientX, clientY: ev.clientY } : null;
@@ -3260,6 +3380,9 @@ export class EditorCanvas {
     // Presence: report the pointer in slide space whether hovering or
     // dragging, so collaborators see the cursor move, not only the edits.
     this.onPointerSample?.(this.toCanvas(ev));
+    if (this.buildBadgesVisible) {
+      this.reportBuildHover(this.drag.kind === 'none' && isHoverMove(ev) ? this.hitTest(this.toCanvas(ev))?.id ?? null : null);
+    }
     if (this.pen) {
       // Hovering moves the preview; with the button down, the press pulls
       // out the new point's handles.
@@ -3840,7 +3963,7 @@ export class EditorCanvas {
 
   private toggleMedia(elementId: string): void {
     const el = this.store.slide?.elements.find((e) => e.id === elementId);
-    if (el?.type === 'video') this.toggleVideo(elementId);
+    if (el?.type === 'video' || el?.type === 'audio') this.toggleVideo(elementId);
     else if (el?.type === 'web') this.toggleWebLive(elementId);
     else if (el?.type === 'image') this.toggleMaskMode(elementId);
     else if (el?.type === 'code' && this.pendingCodePoint) this.codeEditor.begin(elementId, this.pendingCodePoint);
@@ -4053,7 +4176,7 @@ export class EditorCanvas {
         if (shape?.type === 'shape') elements[at] = shapeToTextBox(shape);
       }, { label: 'Add text to shape' });
       this.beginTextEdit(hit.id);
-    } else if (hit.type === 'video' || hit.type === 'web' || hit.type === 'image') {
+    } else if (hit.type === 'video' || hit.type === 'audio' || hit.type === 'web' || hit.type === 'image') {
       // Browsers that do dispatch dblclick (Chromium) already had the pair
       // toggled on its second pointer-up; toggling again would undo it.
       if (ev.timeStamp - this.mediaToggledAt <= DOUBLE_CLICK_MS) return;
@@ -4601,6 +4724,16 @@ export class EditorCanvas {
     return this.textOffsetsForRange(body, range);
   }
 
+  /** The active text selection by block (caretPath.ts), for a session a rebuild ends and reopens. */
+  private editingSelectionBookmark(): TextBookmark | null {
+    if (!this.editingId) return null;
+    const body = this.slideLayer.querySelector<HTMLElement>(
+      `[data-element-id="${CSS.escape(this.editingId)}"] .text-content`,
+    );
+    const range = body ? this.activeTextRange(body) : null;
+    return body && range ? textBookmark(body, TEXT_BLOCKS, range) : null;
+  }
+
   /** Re-select the given offsets inside the element being edited. */
   restoreEditingSelection(offsets: { start: number; end: number } | null): void {
     if (!this.editingId || !offsets) return;
@@ -4919,6 +5052,7 @@ export class EditorCanvas {
         adoptComposedText(event.data, compositionPendingStyle);
       }
       compositionPendingStyle = null;
+      isolateTypingSentinel(window.getSelection());
       if (this.liveTextSync && !liveTimer) liveTimer = window.setTimeout(pushLive, 250);
       scheduleIdleSeal();
     };
@@ -5340,6 +5474,12 @@ export class EditorCanvas {
      * Chromium splits the paragraph and re-established on the line it opens.
      */
     let breakFormats: TypingFormats | null = null;
+    /**
+     * Whether the text being typed replaces a selection across lines: that
+     * joins blocks as a Backspace across them does, and the join copies the
+     * same computed style onto the moved text.
+     */
+    let typedOverLines = false;
     /** The fitted size the text being pasted was copied at, if it came from an auto-fit box. */
     let pastedFit: string | null = null;
     const onInput = (event?: Event) => {
@@ -5349,7 +5489,9 @@ export class EditorCanvas {
         breakFormats = null;
         this.carryTypingFormatsOntoLine(body, formats);
       }
-      if (typed && typed.inputType !== 'insertText' && !typed.inputType.endsWith('CompositionText')) {
+      const restructured = typed?.inputType === 'insertText' ? typedOverLines : true;
+      typedOverLines = false;
+      if (typed && restructured && !typed.inputType.endsWith('CompositionText')) {
         // Whenever Chromium restructures blocks it copies the computed layout
         // of the block it took apart onto what it made: a cut or Backspace
         // across a list item boundary wraps the moved text in a span wearing
@@ -5357,7 +5499,9 @@ export class EditorCanvas {
         // into a paragraph carrying that indent in pixels. Paste strips those
         // declarations on the way in; every other structural input has to as
         // well, or the box saves an indent no control can reach. Plain typing
-        // is left alone: it never restructures anything, and it is hot.
+        // is left alone: it never restructures anything, and it is hot. Typing
+        // over lines does (nightly list fuzz seed 2026103001: the joined words
+        // kept the size the box was fitted to before the join).
         stripLayoutDeclarations(body, { keepLineSpacing: true });
         // In an auto-fit box the computed style a join copies includes the
         // fitted size, which would freeze the moved text at it.
@@ -5399,6 +5543,9 @@ export class EditorCanvas {
       ) {
         // The space that ends a URL is the moment it becomes a link.
         linkifyTypedUrl();
+      }
+      if (typed?.inputType === 'insertText' && !typed.isComposing) {
+        isolateTypingSentinel(window.getSelection());
       }
       if (el.type === 'text' && (el.autoFit || el.noWrap) && !el.autoSize) scheduleAutoFit(node!);
       if (el.type === 'text' && el.autoSize) this.followTextSizeWhileEditing(node!, el.id);
@@ -5455,6 +5602,12 @@ export class EditorCanvas {
       else if (offsets) this.restoreTextRange(body, offsets);
     };
     const onBeforeInput = (event: InputEvent) => {
+      if (event.inputType === 'insertText') {
+        const range = this.activeTextRange(body);
+        const blockOf = (node: Node) => (node instanceof Element ? node : node.parentElement)?.closest(TEXT_BLOCKS);
+        typedOverLines = Boolean(range && !range.collapsed
+          && blockOf(range.startContainer) !== blockOf(range.endContainer));
+      }
       if (event.inputType === 'insertParagraph' || event.inputType === 'insertLineBreak') {
         // What the author has switched on or off at the caret is what the
         // next line starts with — including a format switched *off* whose
@@ -5951,6 +6104,16 @@ export class EditorCanvas {
     const range = document.createRange();
     range.setStart(start.node, start.offset);
     range.setEnd(end.node, end.offset);
+    this.selectTextRange(root, range);
+  }
+
+  /** Put a selection taken before `root` was rewritten back, carried through the rewrite. */
+  private restoreTextBookmark(root: HTMLElement, bookmark: TextBookmark): void {
+    this.selectTextRange(root, rangeForBookmark(root, TEXT_BLOCKS, bookmark));
+  }
+
+  /** Make `range` the live selection and the session bookmark. */
+  private selectTextRange(root: HTMLElement, range: Range): void {
     this.textSelectionRange = range.cloneRange();
     // Asserting a live range inside a contenteditable MOVES FOCUS to it in
     // Chromium — no focus() call involved. While the author is in a panel
@@ -6037,7 +6200,13 @@ export class EditorCanvas {
     return true;
   }
 
-  /** Text node whose authored style controls typing at a collapsed caret. */
+  /**
+   * Text node whose authored style controls typing at a collapsed caret, or
+   * null on a line with no text. Only the caret's own line counts: on an empty
+   * line the flat offset lands on a word of the line before or after, and
+   * Return there opened a line in that word's bold, italic and underline
+   * (nightly seed 20261031).
+   */
   private textNodeAtCaret(root: HTMLElement, range: Range): Text | null {
     if (range.startContainer instanceof Text) return range.startContainer;
     const offsets = this.textOffsetsForRange(root, range);
@@ -6045,13 +6214,20 @@ export class EditorCanvas {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let cursor = 0;
     let previous: Text | null = null;
+    let found: Text | null = null;
     for (let current = walker.nextNode(); current; current = walker.nextNode()) {
       const text = current as Text;
-      if (offsets.start <= cursor + text.data.length) return text;
+      if (offsets.start <= cursor + text.data.length) {
+        found = text;
+        break;
+      }
       cursor += text.data.length;
       previous = text;
     }
-    return previous;
+    found ??= previous;
+    const start = range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement;
+    const line = start?.closest(TEXT_BLOCKS);
+    return found && line && root.contains(line) && !line.contains(found) ? null : found;
   }
 
   /**
@@ -6748,13 +6924,14 @@ export class EditorCanvas {
     );
   }
 
-  /** Return a shared authored spacing for the paragraphs in the live selection. */
-  textSelectionParagraphSpacing(): number | null {
+  /**
+   * The spacing the paragraphs in the selection declare: one value (null when
+   * none declares any), or mixed. Null without a selection.
+   */
+  textSelectionParagraphSpacing(): SelectionBlockValue | null {
     const target = this.selectedTextBlocks(false);
     if (!target) return null;
-    const values = target.blocks.map((block) => Number.parseFloat(block.style.marginBottom));
-    if (values.some((value) => !Number.isFinite(value))) return null;
-    return values.every((value) => value === values[0]) ? values[0] : null;
+    return sharedBlockValue(target.blocks.map((block) => Number.parseFloat(block.style.marginBottom)));
   }
 
   /**
@@ -6769,13 +6946,14 @@ export class EditorCanvas {
     );
   }
 
-  /** The line spacing the paragraphs in the selection share, if they declare one. */
-  textSelectionLineHeight(): number | null {
+  /**
+   * The line spacing the paragraphs in the selection declare: one value (null
+   * when they all follow the box), or mixed. Null without a selection.
+   */
+  textSelectionLineHeight(): SelectionBlockValue | null {
     const target = this.selectedTextBlocks(false);
     if (!target) return null;
-    const values = target.blocks.map((block) => Number(block.style.lineHeight || Number.NaN));
-    if (values.some((value) => !Number.isFinite(value))) return null;
-    return values.every((value) => value === values[0]) ? values[0] : null;
+    return sharedBlockValue(target.blocks.map((block) => Number(block.style.lineHeight || Number.NaN)));
   }
 
   applyTextSelectionColor(value: string | null): boolean {
@@ -6910,7 +7088,11 @@ export class EditorCanvas {
     if (!range) return false;
     if (range.collapsed) {
       const caret = this.textNodeAtCaret(content, range);
-      return Boolean(caret && this.textNodeFormatState(caret, content, format));
+      if (caret) return this.textNodeFormatState(caret, content, format);
+      // A line with no text: what the caret sits in (an empty formatted run,
+      // or the bare line).
+      const start = range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement;
+      return this.elementFormatState(start, content, format);
     }
     const offsets = this.textOffsetsForRange(content, range);
     const first = offsets ? this.textSlicesForOffsets(content, offsets)[0]?.text : null;
@@ -7185,8 +7367,8 @@ export class EditorCanvas {
     if (selectedBlocks.length === 0) return this.declineLiveTextFormat();
 
     // If any selected text belongs to a list, that whole top-level list is the
-    // formatting target. Unrelated paragraphs crossed by the Range are left
-    // alone; this is the familiar Keynote/word-processor list behaviour.
+    // formatting target. Bulleted and Numbered also take in the paragraphs the
+    // Range crosses (below); None leaves them alone.
     const selectedLists = selectedBlocks.filter((block) => /^(OL|UL)$/.test(block.tagName));
     const targets = selectedLists.length > 0 ? selectedLists : selectedBlocks;
     const inserted: Node[] = [];
@@ -7221,47 +7403,54 @@ export class EditorCanvas {
       }
     } else {
       const targetTag = style === 'Numbered' ? 'OL' : 'UL';
-      if (selectedLists.length === 0) {
+      // Every block the selection touches becomes part of the list, the
+      // paragraphs between and around lists too: choosing Bulleted over three
+      // paragraphs and a list makes four bullets, as in Keynote. Converting
+      // only the lists left the paragraphs as they were, so over a pasted
+      // list that had lost its markers the choice seemed to do nothing but
+      // move the selection (Nov 2026).
+      const convertParagraphs = (run: HTMLElement[]) => {
+        if (run.length === 0) return;
         // Keep the typed-marker inference used by automatic list conversion
         // (`1.`, `2)`, `*`, `-`) while limiting it to the selected blocks.
         const source = document.createElement('div');
-        targets.forEach((block) => source.appendChild(block.cloneNode(true)));
+        run.forEach((block) => source.appendChild(block.cloneNode(true)));
         const converted = style === 'Numbered'
           ? paragraphsToOrderedList(source.innerHTML)
           : paragraphsToList(source.innerHTML);
         const template = document.createElement('template');
         template.innerHTML = converted;
         const replacements = [...template.content.childNodes];
-        const parent = targets[0].parentNode;
-        if (!parent || replacements.length === 0) return false;
-        replacements.forEach((replacement) => parent.insertBefore(replacement, targets[0]));
-        targets.forEach((block) => block.remove());
+        const parent = run[0].parentNode;
+        if (!parent || replacements.length === 0) return;
+        replacements.forEach((replacement) => parent.insertBefore(replacement, run[0]));
+        run.forEach((block) => block.remove());
         inserted.push(...replacements);
         changed = true;
-      }
-      const retagList = (list: HTMLElement): HTMLElement => {
-        if (list.tagName === targetTag) return list;
-        const replacement = document.createElement(targetTag.toLowerCase());
-        for (const attr of [...list.attributes]) {
-          if (targetTag === 'UL' && attr.name === 'start') continue;
-          replacement.setAttribute(attr.name, attr.value);
-        }
-        while (list.firstChild) replacement.appendChild(list.firstChild);
-        list.replaceWith(replacement);
-        changed = true;
-        return replacement;
       };
-      for (const block of selectedLists) {
-        if (!/^(OL|UL)$/.test(block.tagName)) continue;
+      let run: HTMLElement[] = [];
+      for (const block of selectedBlocks) {
+        if (!/^(OL|UL)$/.test(block.tagName)) {
+          run.push(block);
+          continue;
+        }
+        convertParagraphs(run);
+        run = [];
         // Sub-lists are part of the list you are converting. Leaving them at
         // their old kind is what made converting a pasted, nested list look
         // like it did nothing at all: the visible items live in the sub-list.
-        const converted = retagList(block);
+        const converted = retagList(block, style === 'Numbered');
+        if (converted !== block) changed = true;
         for (const nested of [...converted.querySelectorAll<HTMLElement>('ul, ol')]) {
-          retagList(nested);
+          if (retagList(nested, style === 'Numbered') !== nested) changed = true;
         }
+        // A marker type on an item outranks the list's (type.css), so the
+        // style chosen here only shows once the items stop overriding it.
+        if (clearListMarkerOverrides(converted)) changed = true;
         inserted.push(converted);
       }
+      convertParagraphs(run);
+      if (inserted.length === 0) return false;
       // Merge adjacent lists created from a multi-paragraph selection.
       for (let index = 1; index < inserted.length; index++) {
         const previous = inserted[index - 1] as HTMLElement;
@@ -8111,6 +8300,53 @@ export class EditorCanvas {
     this.syncTableHeight(selected.elementId);
   }
 
+  insertTableRow(after: boolean): void {
+    const table = this.activeTable();
+    const selected = this.tableSelection;
+    if (!table || !selected) return;
+    const selectedStart = Math.min(selected.row, selected.rowEnd);
+    const selectedEnd = Math.max(selected.row, selected.rowEnd);
+    const index = insertTableRow(table, after ? selectedEnd : selectedStart, after);
+    if (index < 0) return;
+    // The new row is selected — unless merged cells running through it
+    // cover every column, in which case the selection stays on the cells it
+    // was on, which have shifted down when the row went in above them.
+    const column = Math.min(selected.column, selected.columnEnd);
+    const created = table.rows[index];
+    if (created.cells.length > 0) {
+      selected.row = index;
+      selected.rowEnd = index;
+      selected.column = Math.min(column, created.cells.length - 1);
+      selected.columnEnd = selected.column;
+    } else if (!after) {
+      selected.row += 1;
+      selected.rowEnd += 1;
+    }
+    selected.mode = 'cell';
+    selected.rows = table.rows.length;
+    this.commitTableDom('Insert table row');
+    this.syncTableHeight(selected.elementId);
+  }
+
+  deleteTableRow(): void {
+    const table = this.activeTable();
+    const selected = this.tableSelection;
+    if (!table || !selected) return;
+    const start = Math.min(selected.row, selected.rowEnd);
+    const end = Math.max(selected.row, selected.rowEnd);
+    if (end - start + 1 >= table.rows.length) return;
+    const column = Math.min(selected.column, selected.columnEnd);
+    deleteTableRows(table, start, end);
+    selected.rows = table.rows.length;
+    selected.row = Math.min(start, selected.rows - 1);
+    selected.rowEnd = selected.row;
+    selected.column = Math.max(0, Math.min(column, (table.rows[selected.row]?.cells.length ?? 1) - 1));
+    selected.columnEnd = selected.column;
+    selected.mode = 'cell';
+    this.commitTableDom(start === end ? 'Delete table row' : 'Delete table rows');
+    this.syncTableHeight(selected.elementId);
+  }
+
   private captureTextSelection(): void {
     if (!this.editingId) return;
     const selection = window.getSelection();
@@ -8166,7 +8402,66 @@ export class EditorCanvas {
   setBuildBadgesVisible(visible: boolean): void {
     if (this.buildBadgesVisible === visible) return;
     this.buildBadgesVisible = visible;
+    if (!visible) {
+      this.buildHighlight = null;
+      this.reportBuildHover(null);
+    }
     this.render();
+  }
+
+  /**
+   * Light up these objects, dimming the rest of the slide, while their builds
+   * are pointed at in the Build panel; null puts the slide back.
+   */
+  setBuildHighlight(elementIds: string[] | null): void {
+    const next = elementIds && elementIds.length > 0 ? elementIds : null;
+    if (next?.join() === this.buildHighlight?.join()) return;
+    this.buildHighlight = next;
+    this.redrawOverlay();
+  }
+
+  private reportBuildHover(elementId: string | null): void {
+    if (elementId === this.buildHoverId) return;
+    this.buildHoverId = elementId;
+    this.onBuildHover?.(elementId);
+  }
+
+  /**
+   * A veil over the slide with a hole and an outline at each of `lit`, so the
+   * objects a pointed-at build animates stand out from the rest.
+   */
+  private buildHighlightVeil(deck: Deck, slide: Slide | undefined, lit: SlideElement[]): SVGSVGElement {
+    const ns = 'http://www.w3.org/2000/svg';
+    const make = (tag: string, attrs: Record<string, string | number>) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, String(value));
+      return node;
+    };
+    const { w, h } = slideCanvas(deck, slide);
+    const pad = 6 / this.scale;
+    const svg = make('svg', { class: 'build-highlight', width: w, height: h, viewBox: `0 0 ${w} ${h}` }) as SVGSVGElement;
+    // The veil is the slide with a hole cut at each object (even-odd fill),
+    // its corners turned with the object; lines keep their box unrotated, as
+    // their selection does, since their geometry is already in canvas space.
+    const holes = lit.map((el) => {
+      const angle = el.rot && !hasEndpoints(el) ? (el.rot * Math.PI) / 180 : 0;
+      const cx = el.x + el.w / 2;
+      const cy = el.y + el.h / 2;
+      const hw = el.w / 2 + pad;
+      const hh = el.h / 2 + pad;
+      return [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(([dx, dy]) => [
+        cx + dx * Math.cos(angle) - dy * Math.sin(angle),
+        cy + dx * Math.sin(angle) + dy * Math.cos(angle),
+      ].map((v) => Math.round(v * 10) / 10).join(' '));
+    });
+    const d = [`M0 0H${w}V${h}H0Z`, ...holes.map((corners) => `M${corners.join('L')}Z`)].join('');
+    svg.appendChild(make('path', { d, class: 'build-highlight-veil', 'fill-rule': 'evenodd' }));
+    for (const corners of holes) {
+      svg.appendChild(make('polygon', {
+        points: corners.join(' '), class: 'build-highlight-outline', 'stroke-width': 2 / this.scale,
+      }));
+    }
+    return svg;
   }
 
   /** The element whose mask is being edited, if any. */
@@ -8376,7 +8671,7 @@ export class EditorCanvas {
       const files = dropped.flatMap((original) => {
         const name = mediaFileName(original.name, original.type);
         const kind = name ? classifyMediaName(name) : null;
-        if (!name || (kind !== 'image' && kind !== 'video')) return [];
+        if (!name || !kind) return [];
         const file = name === original.name
           ? original
           : new File([original], name, { type: original.type, lastModified: original.lastModified });
@@ -8392,20 +8687,22 @@ export class EditorCanvas {
         const fetched = await this.dropWebImage(e.dataTransfer, dropPoint);
         if (!fetched && (refused.length > 0 || offeredImage)) {
           this.notice(refused.length > 0
-            ? `Can't add ${refused.join(', ')}: only images and videos can go on a slide.`
+            ? `Can't add ${refused.join(', ')}: only images, videos and sound files can go on a slide.`
             : "That image can't be copied out of the page it came from. Save it, then drop the file.");
         }
         return;
       }
       if (refused.length > 0) {
-        this.notice(`Skipped ${refused.join(', ')}: only images and videos can go on a slide.`);
+        this.notice(`Skipped ${refused.join(', ')}: only images, videos and sound files can go on a slide.`);
       }
 
       // Natural size and a preview frame are read from the local bytes before
       // anything uploads, so the placeholder lands with the right aspect and
       // shows the first frame while the import runs.
       const probes = await Promise.all(
-        files.map(({ file, kind }) => probeLocalFile(file, kind)),
+        files.map(({ file, kind }) => (kind === 'audio'
+          ? Promise.resolve({ width: AUDIO_BOX.waveform.w, height: AUDIO_BOX.waveform.h, preview: null })
+          : probeLocalFile(file, kind))),
       );
 
       const created: string[] = [];
@@ -8416,7 +8713,7 @@ export class EditorCanvas {
           h: probes[i].height ?? (file.name.toLowerCase().endsWith('.pdf') ? 1000 : 900),
         };
         const maxW = slideCanvas(deck, this.store.slide).w * 0.6;
-        const scale = Math.min(1, maxW / natural.w);
+        const scale = kind === 'audio' ? 1 : Math.min(1, maxW / natural.w);
         const id = makeId(kind);
         created.push(id);
         return {
@@ -8448,6 +8745,15 @@ export class EditorCanvas {
             style: {},
           };
           const src = makePendingSrc(drop.id, drop.file.name);
+          if (drop.kind === 'audio') {
+            addAudioClip(d, slide, {
+              id: drop.id,
+              src,
+              at: { x: dropPoint.x + offset, y: dropPoint.y + offset },
+              z: base.z,
+            });
+            return;
+          }
           slide.elements.push(
             drop.kind === 'video'
               ? {
@@ -8609,9 +8915,13 @@ export class EditorCanvas {
       // deck, so it stayed broken after a reload too.
       for (const slide of d.slides) {
         for (const el of slide.elements) {
-          if (el.type !== 'image' && el.type !== 'video') continue;
+          if (el.type !== 'image' && el.type !== 'video' && el.type !== 'audio') continue;
           if (pendingToken(el.src) !== token) continue;
           el.src = asset.src;
+          if (el.type === 'audio') {
+            if (asset.waveform?.max.length) el.waveform = asset.waveform;
+            continue;
+          }
           // If the box is untouched and the real dimensions differ from the
           // local guess (a PDF, or an undecodable codec), refit it in place.
           if (el.w === w && el.h === h && asset.width && asset.height) {
@@ -8668,6 +8978,8 @@ function sameStructure(a: Slide, b: Slide, ignoreHtml = false): boolean {
     ) return false;
     if (!ignoreHtml && 'html' in x && 'html' in y && x.html !== y.html) return false;
     if (x.class.join(' ') !== y.class.join(' ')) return false;
+    // How a sound shows is the body's structure; its colour, speed and trim patch.
+    if (x.type === 'audio' && y.type === 'audio' && (x.display !== y.display || x.controls !== y.controls)) return false;
     if (
       (x.type === 'text' || x.type === 'image' || x.type === 'video') &&
       (y.type === 'text' || y.type === 'image' || y.type === 'video') &&

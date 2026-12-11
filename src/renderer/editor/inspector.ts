@@ -1,9 +1,12 @@
 import { codeTypeSection } from './codeInspector.js';
 import {
-  MAX_SLIDE_CANVAS, MIN_SLIDE_CANVAS, STROKE_DASHES, STROKE_STYLES, sameCanvas, slideCanvas,
-  type Canvas, type Deck, type MediaEffect, type ShapeEl, type Slide, type SlideElement, type StrokeDash,
-  type StrokeStyle,
+  MAX_SLIDE_CANVAS, MAX_VIDEO_SPEED, MIN_SLIDE_CANVAS, MIN_VIDEO_SPEED, STROKE_DASHES, STROKE_STYLES,
+  sameCanvas, slideCanvas, videoSpeed,
+  type AudioDisplay, type Canvas, type Deck, type MediaEffect, type ShapeEl, type Slide, type SlideElement,
+  type StrokeDash, type StrokeStyle,
 } from '@shared/deck.js';
+import { isPendingSrc } from '@shared/media.js';
+import { AUDIO_BOX } from '@shared/audio.js';
 import { braceDepthOf } from '@shared/brace.js';
 import { flipElement, normalizeDegrees, type FlipAxis } from '@shared/flip.js';
 import { drawnAtPixelScale, redrawPathAtSize } from '@shared/pathNodes.js';
@@ -25,6 +28,7 @@ import {
 } from '@shared/paragraphs.js';
 import {
   rotatedBounds,
+  type SelectionBlockValue,
   type TableBorderPreset,
   type TableBorderSettings,
   type TableSelection,
@@ -144,6 +148,13 @@ const VIDEO_FLAG_LABELS = {
   controls: 'Controls',
 } as const;
 
+/** An audio clip's flags, as the inspector names them. */
+const AUDIO_FLAG_LABELS = {
+  controls: 'Show controls while presenting',
+  autoplay: 'Play when the slide appears',
+  loop: 'Loop',
+} as const;
+
 /** What fits in one stop of the playback toggle strip. */
 const VIDEO_FLAG_SHORT = {
   autoplay: 'auto',
@@ -204,11 +215,11 @@ export class Inspector {
   /** Apply spacing after only the paragraphs covered by the live text selection. */
   onApplyTextSelectionParagraphSpacing?: (value: number | null) => boolean;
   /** Authored spacing shared by the paragraphs in the live text selection. */
-  textSelectionParagraphSpacing?: () => number | null;
+  textSelectionParagraphSpacing?: () => SelectionBlockValue | null;
   /** Set line spacing on only the paragraphs covered by the live text selection. */
   onApplyTextSelectionLineHeight?: (value: number | null) => boolean;
   /** Line spacing shared by the paragraphs in the live text selection. */
-  textSelectionLineHeight?: () => number | null;
+  textSelectionLineHeight?: () => SelectionBlockValue | null;
   onApplyTextSelectionColor?: (value: string | null) => boolean;
   onApplyTextSelectionAlignment?: (value: 'left' | 'center' | 'right' | 'justify') => boolean;
   /** Convert only the paragraphs covered by the live text selection. */
@@ -244,6 +255,8 @@ export class Inspector {
   };
   onInsertTableColumn?: (after: boolean) => void;
   onDeleteTableColumn?: () => void;
+  onInsertTableRow?: (after: boolean) => void;
+  onDeleteTableRow?: () => void;
   /** Toggle crop-editing mode on the canvas for an image or video. */
   onToggleMask?: (elementId: string) => void;
   /** Which element is currently in mask mode, so the button can reflect it. */
@@ -1012,6 +1025,40 @@ export class Inspector {
    * which also loops between them — the native `loop` attribute cannot, since
    * it always restarts at zero.
    */
+  /**
+   * How fast the selected videos play, as a multiple of normal speed. Empty
+   * means normal speed. A synced clip's partners take the same speed: the
+   * group plays from one clock, so a partner at another speed could not
+   * stay on its frame.
+   */
+  private videoSpeedField(videos: Array<Extract<SlideElement, { type: 'video' | 'audio' }>>): HTMLElement {
+    const setSpeed = (value: number): void => {
+      const speed = Math.min(MAX_VIDEO_SPEED, Math.max(MIN_VIDEO_SPEED, value));
+      const selection = this.store.get().selection;
+      const groups = new Set(videos.map((video) => (video.type === 'video' ? video.syncGroup : undefined)).filter(Boolean));
+      const slideIndex = this.store.get().slideIndex;
+      this.store.commit((deck) => {
+        for (const element of deck.slides[slideIndex]?.elements ?? []) {
+          if (element.type !== 'video' && element.type !== 'audio') continue;
+          const grouped = element.type === 'video' && element.syncGroup && groups.has(element.syncGroup);
+          if (!selection.has(element.id) && !grouped) continue;
+          if (speed === 1) delete element.playbackRate;
+          else element.playbackRate = speed;
+        }
+      }, { label: videos.every((video) => video.type === 'audio') ? 'Change audio speed' : 'Change video speed' });
+    };
+    const field = numberField('Speed', commonValue(videos.map(videoSpeed)), setSpeed, {
+      step: 0.25,
+      unit: '× normal',
+      placeholder: 'Mixed',
+      onClear: () => setSpeed(1),
+    });
+    field.classList.add('video-speed-field');
+    field.title = 'Playback speed: 2 plays twice as fast, 0.5 at half speed. '
+      + 'The file is untouched; the trim stays in the file\'s own seconds.';
+    return field;
+  }
+
   private trimSection(el: Extract<SlideElement, { type: 'video' }>): HTMLElement {
     const trim = optionSection('Trim', 'video-trim-options');
     const wrap = trim.content;
@@ -2098,6 +2145,11 @@ export class Inspector {
         ), VIDEO_FLAG_SHORT[key]));
       }
       playback.content.appendChild(flags);
+      if (!anyEmbed) {
+        playback.content.appendChild(this.videoSpeedField(
+          media.filter((element): element is Extract<SlideElement, { type: 'video' }> => element.type === 'video'),
+        ));
+      }
       // Real next to simulated, before next to after: one clock while presenting.
       const groups = media.map((element) => (element.type === 'video' ? element.syncGroup ?? null : null));
       const shared = groups[0] !== null && groups.every((group) => group === groups[0]);
@@ -2265,8 +2317,110 @@ export class Inspector {
     return section.section;
   }
 
+  /** Trim for a sound: the same in/out handles as a video's, without the frame preview. */
+  private audioTrimSection(el: Extract<SlideElement, { type: 'audio' }>): HTMLElement {
+    const trim = optionSection('Trim', 'video-trim-options');
+    const wrap = trim.content;
+    const duration = this.durations.get(el.id) ?? null;
+    if (duration === null) {
+      if (!isPendingSrc(el.src)) {
+        void window.api.probeAsset(el.src).then((info) => {
+          if (info.duration && info.duration > 0) {
+            this.durations.set(el.id, info.duration);
+            this.render();
+          }
+        });
+      }
+      wrap.appendChild(hint(isPendingSrc(el.src) ? 'Still uploading…' : 'Reading clip length…'));
+      return trim.section;
+    }
+    const end = el.end ?? duration;
+    const readout = trim.caption;
+    readout.hidden = false;
+    const setReadout = (from: number, to: number) => {
+      readout.textContent = `${from.toFixed(2)} – ${to.toFixed(2)} s of ${duration.toFixed(2)}`;
+    };
+    setReadout(el.start, end);
+    const range = trimRangeSlider(el.start, end, duration, (_edge, _v, start, stop) => setReadout(start, stop),
+      (start, stop) => this.store.updateSelected((e) => {
+        if (e.type !== 'audio') return;
+        e.start = Math.max(0, Math.min(start, stop - 0.05));
+        e.end = stop >= duration - 0.01 ? null : stop;
+      }, { label: 'Trim audio' }));
+    wrap.appendChild(range);
+    const reset = button('Reset trim', () => this.store.updateSelected((e) => {
+      if (e.type !== 'audio') return;
+      e.start = 0;
+      e.end = null;
+    }, { label: 'Reset audio trim' }), 'ghost trim-reset');
+    reset.disabled = el.start === 0 && el.end === null;
+    wrap.appendChild(reset);
+    return trim.section;
+  }
+
   private typeSection(el: SlideElement): HTMLElement | null {
     switch (el.type) {
+      case 'audio': {
+        const wrap = typeSections();
+        const look = optionSection('Audio', 'audio-display-options');
+        look.content.appendChild(segmentedSelectField('Show', [
+          { value: 'waveform', title: 'Waveform with a play button', text: 'Waveform' },
+          { value: 'icon', title: 'Speaker icon, as in Keynote and PowerPoint', text: 'Icon' },
+        ], el.display, (value) => this.store.updateSelected((e) => {
+          if (e.type !== 'audio' || e.display === value) return;
+          const display = value as AudioDisplay;
+          // Each look has its own natural shape, scaled down when the slide
+          // canvas is narrower than the default waveform box.
+          const canvas = slideCanvas(this.store.get().deck, this.store.slide);
+          const raw = AUDIO_BOX[display];
+          const fit = Math.min(1, (canvas.w * 0.85) / raw.w, (canvas.h * 0.85) / raw.h);
+          const w = Math.max(48, Math.round(raw.w * fit));
+          const h = Math.max(48, Math.round(raw.h * fit));
+          e.x = Math.round(Math.min(Math.max(0, e.x + (e.w - w) / 2), Math.max(0, canvas.w - w)));
+          e.y = Math.round(Math.min(Math.max(0, e.y + (e.h - h) / 2), Math.max(0, canvas.h - h)));
+          e.w = w;
+          e.h = h;
+          e.display = display;
+        }, { label: value === 'icon' ? 'Show sound as an icon' : 'Show sound as a waveform' })));
+        const color = colorField('Color', el.color ?? null, (value) => this.store.updateSelected((e) => {
+          if (e.type !== 'audio') return;
+          if (value) e.color = value;
+          else delete e.color;
+        }, { label: 'Change audio colour' }), { clear: { kind: 'none', label: 'Default blue' } });
+        look.content.appendChild(color);
+        wrap.appendChild(look.section);
+
+        const playback = optionSection('Playback', 'video-playback-options');
+        const play = document.createElement('button');
+        play.className = 'panel-action video-preview-toggle';
+        const setLabel = (playing: boolean) => {
+          play.textContent = playing ? '❚❚ Pause preview' : '▶ Play preview';
+          play.title = playing ? 'Stop listening' : 'Listen to the clip';
+        };
+        setLabel(false);
+        play.disabled = isPendingSrc(el.src);
+        play.addEventListener('click', () => setLabel(this.onTogglePlay?.(el.id) ?? false));
+        playback.content.appendChild(play);
+        const flags = document.createElement('div');
+        flags.className = 'video-checkbox-grid';
+        for (const key of ['controls', 'autoplay', 'loop'] as const) {
+          flags.appendChild(toggleSegment(
+            checkboxField(AUDIO_FLAG_LABELS[key], el[key], (v) => this.store.updateSelected((e) => {
+              if (e.type === 'audio') e[key] = v;
+            })),
+            VIDEO_FLAG_SHORT[key],
+          ));
+        }
+        playback.content.appendChild(flags);
+        playback.content.appendChild(this.videoSpeedField([el]));
+        if (!el.controls && el.display === 'icon') {
+          playback.content.appendChild(hint('Hidden while presenting: only its builds play it.'));
+        }
+        wrap.appendChild(playback.section);
+        wrap.appendChild(this.audioTrimSection(el));
+        return wrap;
+      }
+
       case 'video': {
         const wrap = typeSections();
         const linked = isLinkedMediaSrc(el.src);
@@ -2308,6 +2462,7 @@ export class Inspector {
           ));
         }
         playback.content.appendChild(flags);
+        if (!embedded) playback.content.appendChild(this.videoSpeedField([el]));
         if (el.syncGroup) {
           const partners = this.store.slide?.elements.filter((other) =>
             other.id !== el.id && other.type === 'video' && other.syncGroup === el.syncGroup).length ?? 0;
@@ -2843,6 +2998,18 @@ export class Inspector {
             (remove as HTMLButtonElement).disabled = selected.columns <= 1;
             columns.appendChild(remove);
             table.content.appendChild(columns);
+            const rows = document.createElement('div');
+            rows.className = 'button-row table-row-buttons';
+            rows.append(
+              button('Insert row above', () => this.onInsertTableRow?.(false)),
+              button('Insert row below', () => this.onInsertTableRow?.(true)),
+            );
+            const removeRows = button('Delete row', () => this.onDeleteTableRow?.());
+            removeRows.classList.add('danger');
+            // Deleting every row would leave no table: at least one stays.
+            (removeRows as HTMLButtonElement).disabled = rowEnd - rowStart + 1 >= selected.rows;
+            rows.appendChild(removeRows);
+            table.content.appendChild(rows);
           }
           // Table actions operate on the cell selection owned by the live
           // contenteditable. None of these buttons needs focus; keeping the
@@ -2910,10 +3077,16 @@ export class Inspector {
           ),
         );
         layout.content.appendChild(alignment);
+        // Paragraphs that disagree show nothing, so whatever is typed applies
+        // to all of them; a number shown there would be one paragraph's, and
+        // typing that same number would change nothing.
         const selectedParagraphSpacing = this.textSelectionParagraphSpacing?.() ?? null;
-        layout.content.appendChild(optionalNumberField(
+        const shownParagraphSpacing = selectedParagraphSpacing?.mixed
+          ? null
+          : selectedParagraphSpacing?.value ?? el.paragraphSpacing ?? null;
+        const paragraphSpacingField = optionalNumberField(
           'Paragraph spacing',
-          selectedParagraphSpacing ?? el.paragraphSpacing ?? null,
+          shownParagraphSpacing,
           (value) => {
             const spacing = Math.max(0, value);
             if (this.onApplyTextSelectionParagraphSpacing?.(spacing)) return;
@@ -2930,16 +3103,22 @@ export class Inspector {
           'px',
           {
             min: 0,
-            themeValue: (selectedParagraphSpacing ?? el.paragraphSpacing ?? null) === null
+            themeValue: shownParagraphSpacing === null && !selectedParagraphSpacing?.mixed
               ? computedTypography?.paragraphSpacing ?? null
               : null,
           },
-        ));
+        );
+        if (selectedParagraphSpacing?.mixed) {
+          paragraphSpacingField.querySelector('input')!.placeholder = 'Mixed';
+        }
+        layout.content.appendChild(paragraphSpacingField);
         // Editing with a selection, the control is the selected paragraphs'
         // spacing (as Paragraph spacing is); otherwise the box's.
         const selectedLineHeight = this.textSelectionLineHeight?.() ?? null;
-        const shownLineHeight = selectedLineHeight ?? boxLineSpacing(el);
-        layout.content.appendChild(lineSpacingField(
+        const shownLineHeight = selectedLineHeight?.mixed
+          ? null
+          : selectedLineHeight?.value ?? boxLineSpacing(el);
+        const lineHeightField = lineSpacingField(
           shownLineHeight,
           (value) => {
             if (this.onApplyTextSelectionLineHeight?.(value)) return;
@@ -2953,8 +3132,10 @@ export class Inspector {
               if (e.type === 'text') setWholeTextLineHeight(e, null);
             }, { label: 'Use theme line spacing' });
           },
-          shownLineHeight === null ? computedTypography?.lineHeight ?? null : null,
-        ));
+          shownLineHeight === null && !selectedLineHeight?.mixed ? computedTypography?.lineHeight ?? null : null,
+        );
+        if (selectedLineHeight?.mixed) lineHeightField.querySelector('input')!.placeholder = 'Mixed';
+        layout.content.appendChild(lineHeightField);
         wrap.append(typography.section, layout.section, this.textBoxSection(el));
         wrap.appendChild(this.shadowSection([el], 'text'));
         // A box shadow needs a box: it appears once the text has a fill or a border.

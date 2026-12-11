@@ -11,12 +11,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import WebSocket from 'ws';
 import { emptyDeck, parseDeck } from '../src/shared/deck.js';
 import { saveDeck } from '../src/main/deckStore.js';
+import { AGENT_HOST_TOKEN_HEADER, readAgentHostMarker } from '../src/main/agentHost.js';
 import { COLLAB_PROTOCOL_VERSION, ServerMessageSchema } from '../src/shared/collab.js';
-import { startCollabServer, type RunningCollabServer } from '../src/server/collabServer.js';
+import { sanitizeServerHtml, startCollabServer, type RunningCollabServer } from '../src/server/collabServer.js';
 import { createCloudflareAccessVerifier, normalizeTeamDomain } from '../src/server/cloudflareAccess.js';
 import { LocalAgentRegistry } from '../src/server/localAgents.js';
 
@@ -449,5 +450,136 @@ describe('collab server Cloudflare Access door', () => {
     await expect(startCollabServer({
       rootDir, port: 0, host: '127.0.0.1', cloudflareAccess: { teamDomain: TEAM, audience: AUD, port: 0 },
     })).rejects.toThrow(/accessControl/);
+  });
+
+  it('keeps /api/agent-host/* strictly local: refuses Cloudflare and proxied Tailscale requests even with the real token', async () => {
+    const marker = await readAgentHostMarker(rootDir);
+    expect(marker).not.toBeNull();
+    const tokenHeaders = { [AGENT_HOST_TOKEN_HEADER]: marker!.token };
+
+    // Bare loopback with the real token works.
+    expect((await get(server.port, '/api/agent-host/context?deck=private', tokenHeaders)).status).toBe(200);
+
+    // Through the Cloudflare door: refused even for admin with the real token.
+    expect((await get(server.cloudflarePort!, '/api/agent-host/context?deck=private', { ...as(ADMIN), ...tokenHeaders })).status).toBe(403);
+    const cfPost = await fetch(`http://127.0.0.1:${server.cloudflarePort}/api/agent-host/request?deck=private`, {
+      method: 'POST', headers: { ...as(ADMIN), ...tokenHeaders, 'content-type': 'application/json' }, body: '{}',
+    });
+    expect(cfPost.status).toBe(403);
+
+    // Through a reverse proxy on loopback (Tailscale Serve / X-Forwarded-For): refused even with the real token.
+    expect((await get(server.port, '/api/agent-host/context?deck=private', {
+      ...tokenHeaders, 'tailscale-user-login': ADMIN,
+    })).status).toBe(403);
+    expect((await get(server.port, '/api/agent-host/context?deck=private', {
+      ...tokenHeaders, 'x-forwarded-for': '100.64.0.9',
+    })).status).toBe(403);
+  });
+
+  it('hides the shared tutorial and server URLs from Cloudflare guests', async () => {
+    const tutRoot = await mkdtemp(join(tmpdir(), 'collab-cf-tutorial-'));
+    const dir = join(tutRoot, 'for-prof');
+    await mkdir(dir, { recursive: true });
+    await saveDeck(dir, parseDeck({ ...emptyDeck('for-prof'), slides: [{ id: 's1', name: 'One' }] }));
+    await writeFile(join(dir, 'access.json'), JSON.stringify({
+      owner: ADMIN, visibility: 'private', sharedWith: [{ login: PROF, role: 'view' }],
+    }), 'utf8');
+    const tutServer = await startCollabServer({
+      rootDir: tutRoot,
+      port: 0,
+      host: '127.0.0.1',
+      accessControl: { admin: ADMIN },
+      tutorialDir: resolve('resources/tutorial'),
+      cloudflareAccess: {
+        teamDomain: TEAM,
+        audience: AUD,
+        port: 0,
+        publicUrl: 'https://slides.example.com',
+        verifier: createCloudflareAccessVerifier({ teamDomain: TEAM, audience: AUD }, { fetch: certsEndpoint([key]).fetch }),
+      },
+    });
+    try {
+      const cfPort = tutServer.cloudflarePort!;
+      const cfg = (await get(cfPort, '/api/config', as(PROF))).body;
+      expect(cfg.access).toMatchObject({ user: PROF, admin: false, guest: true });
+      expect(cfg.tutorial).toBeNull();
+      expect(cfg.urls).toEqual([]);
+
+      expect((await get(cfPort, '/api/tutorial', as(PROF))).status).toBe(403);
+      expect((await get(cfPort, '/tutorial/FEATURES.md', as(PROF))).status).toBe(403);
+      expect((await get(cfPort, '/api/deck?deck=~tutorial', as(PROF))).status).toBe(403);
+      const copy = await fetch(`http://127.0.0.1:${cfPort}/api/tutorial/copy`, { method: 'POST', headers: as(PROF) });
+      expect(copy.status).toBe(403);
+
+      // The admin on the tailnet port still has the tutorial.
+      const adminCfg = (await get(tutServer.port, '/api/config')).body;
+      expect(adminCfg.access).toMatchObject({ user: ADMIN, admin: true, guest: false });
+      expect(adminCfg.tutorial).toMatchObject({ deckId: '~tutorial' });
+    } finally {
+      await tutServer.close();
+      await rm(tutRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses redeeming an anonymous view-link token on the Cloudflare door and rotates tokens on mode switch', async () => {
+    const dual = await startCollabServer({
+      rootDir,
+      port: 0,
+      host: '127.0.0.1',
+      accessControl: { admin: ADMIN },
+      cloudflareAccess: {
+        teamDomain: TEAM,
+        audience: AUD,
+        port: 0,
+        publicUrl: 'https://slides.example.com',
+        verifier: createCloudflareAccessVerifier({ teamDomain: TEAM, audience: AUD }, { fetch: certsEndpoint([key]).fetch }),
+      },
+      viewLinks: { port: 0, publicUrl: 'https://view.example.com' },
+    });
+    try {
+      const put = (body: object) => fetch(`http://127.0.0.1:${dual.port}/api/access?deck=private`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      }).then((r) => r.json() as Promise<any>);
+
+      const anyone = await put({ link: 'anyone' });
+      const viewToken = new URL(anyone.linkUrl).searchParams.get('view')!;
+
+      // A Cloudflare guest cannot redeem an anonymous view token into a persistent named viewer grant.
+      const stranger = 'opportunist@elsewhere.example';
+      expect((await get(dual.cloudflarePort!, `/?deck=private&invite=${viewToken}`, as(stranger))).status).toBe(403);
+      expect((await get(dual.cloudflarePort!, '/api/deck?deck=private', as(stranger))).status).toBe(403);
+      expect((await get(dual.port, '/api/access?deck=private')).body.sharedWith).toEqual([]);
+
+      // Switching between anyone <-> on always rotates the token.
+      const signedIn = await put({ link: 'on' });
+      const inviteToken = new URL(signedIn.linkUrl).searchParams.get('invite')!;
+      expect(inviteToken).not.toBe(viewToken);
+      const backToAnyone = await put({ link: 'anyone' });
+      expect(new URL(backToAnyone.linkUrl).searchParams.get('view')).not.toBe(inviteToken);
+    } finally {
+      await dual.close();
+    }
+  });
+
+  it('preserves clickable text links (<a href="https://...">) while stripping external audio and unlisted posters in server HTML sanitization', async () => {
+    const allowed = new Set(['https://cdn.example.com/demo.mp4']);
+    const input = [
+      '<p><a href="https://example.com/paper">Paper</a></p>',
+      '<link rel="stylesheet" href="https://evil.example/style.css">',
+      '<video src="https://cdn.example.com/demo.mp4" poster="https://evil.example/p.png"></video>',
+      '<audio src="https://cdn.example.com/demo.mp4"></audio>',
+      '<img src="https://evil.example/pixel.png">',
+    ].join('');
+    const result = await sanitizeServerHtml(input, join(rootDir, 'private'), allowed);
+    expect(result.html).toContain('href="https://example.com/paper"');
+    expect(result.html).toContain('src="https://cdn.example.com/demo.mp4"');
+    expect(result.html).not.toContain('evil.example');
+    expect(result.html).toContain('<audio></audio>');
+    expect(result.blocked).toEqual([
+      'https://evil.example/style.css',
+      'https://evil.example/p.png',
+      'https://cdn.example.com/demo.mp4',
+      'https://evil.example/pixel.png',
+    ]);
   });
 });

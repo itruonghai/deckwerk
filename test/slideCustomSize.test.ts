@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import {
   MAX_SLIDE_CANVAS,
@@ -11,18 +11,22 @@ import {
   type Deck,
   type Slide,
 } from '../src/shared/deck.js';
+import { addAudioClip } from '../src/shared/audio.js';
+import { rewriteAssetSrcs } from '../src/shared/clipboard.js';
 import { diffDecks } from '../src/shared/deckDiff.js';
 import { applyOpsLenient } from '../src/shared/collabApply.js';
 import { applyAgentOperations, authoredScene } from '../src/shared/agent.js';
 import { applyNativeEdits } from '../src/shared/nativeEdits.js';
-import { slidesFromMeasured, slidesToHtml } from '../src/shared/htmlSlides.js';
+import { carrySlideState, pageBases, slidesFromMeasured, slidesToHtml } from '../src/shared/htmlSlides.js';
 import { measureSlides } from '../src/shared/htmlMeasure.js';
 import { EditorStore } from '../src/renderer/editor/store.js';
 import { Inspector, fitSlideToContent } from '../src/renderer/editor/inspector.js';
 import { SlideRail } from '../src/renderer/editor/slideRail.js';
+import { showSearchDialog } from '../src/renderer/editor/searchDialog.js';
 import { insertShape, insertText } from '../src/renderer/editor/elementCreation.js';
 import { insertCode } from '../src/renderer/editor/codeInspector.js';
 import { applyStageScale } from '../src/renderer/player/render.js';
+import { renderAudioBody } from '../src/renderer/player/audioRender.js';
 import { buildPrintPages, printPageRule } from '../src/renderer/print/pages.js';
 
 function twoSlideDeck(): Deck {
@@ -125,7 +129,7 @@ describe('per-slide custom canvas size', () => {
     const html = slidesToHtml(deck.slides, deck.canvas);
     expect(html).toContain('data-canvas="1920x1080"');
     expect(html).toContain('data-canvas="1200x800"');
-    expect(html).toContain('width:1200px; height:800px');
+    expect(html).toContain('section.slide[data-canvas="1200x800"] { width: 1200px; height: 800px; }');
 
     const dom = new JSDOM(html);
     const measured = measureSlides(dom.window.document);
@@ -313,5 +317,151 @@ describe('per-slide custom canvas size', () => {
     expect(pages[1].page.style.width).toBe('1200px');
     expect(pages[1].page.style.height).toBe('800px');
     expect(pages[1].page.style.getPropertyValue('page')).toBe('deckwerk-size-1200x800');
+  });
+
+  it('centers and fits addAudioClip inside small custom slides and sizes search thumbnails per slide', () => {
+    const deck = parseDeck({
+      ...emptyDeck('Small'),
+      slides: [
+        { id: 's1', name: 'Default', elements: [{ id: 't1', type: 'text', x: 10, y: 10, w: 200, h: 40, html: '<p>needle</p>' }] },
+        { id: 's2', name: 'Tiny', canvas: { w: 320, h: 240 }, elements: [{ id: 't2', type: 'text', x: 10, y: 10, w: 200, h: 40, html: '<p>needle</p>' }] },
+      ],
+    });
+    const el = addAudioClip(deck, deck.slides[1], {
+      id: 'aud-small',
+      src: 'assets/beep.wav',
+      waveform: { max: [32, 60], min: [32, 60], rms: [20, 40] },
+    });
+    expect(el.w).toBeLessThanOrEqual(320);
+    expect(el.h).toBeLessThanOrEqual(240);
+    expect(el.x).toBeGreaterThanOrEqual(0);
+    expect(el.y).toBeGreaterThanOrEqual(0);
+    expect(el.x + el.w).toBeLessThanOrEqual(320);
+    expect(el.y + el.h).toBeLessThanOrEqual(240);
+
+    (window as unknown as { api: unknown }).api = { assetUrl: (s: string) => s };
+    const store = new EditorStore(deck, '/tmp/search-custom');
+    showSearchDialog(store);
+    const searchInput = document.querySelector<HTMLInputElement>('#deckwerk-search input')!;
+    searchInput.value = 'needle';
+    searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    // Search debounces 120ms; wait briefly or trigger via Enter? Let's use fake timers or check with vi.waitFor.
+    return vi.waitFor(() => {
+      const thumbs = [...document.querySelectorAll<HTMLElement>('.light-table-thumb')];
+      expect(thumbs).toHaveLength(2);
+      expect(thumbs[0].style.width).toBe('176px');
+      expect(thumbs[0].style.height).toBe(`${Math.round(1080 * (176 / 1920))}px`);
+      expect(thumbs[1].style.width).toBe('176px');
+      expect(thumbs[1].style.height).toBe(`${Math.round(240 * (176 / 320))}px`);
+      document.getElementById('deckwerk-search')?.remove();
+    });
+  });
+
+  it('hides video speed controls for YouTube embeds while showing them for direct linked videos', () => {
+    const deck = parseDeck({
+      ...emptyDeck('Video'),
+      slides: [{
+        id: 's1',
+        name: 'Media',
+        elements: [
+          { id: 'yt', type: 'video', x: 0, y: 0, w: 640, h: 360, src: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
+          { id: 'mp4', type: 'video', x: 0, y: 400, w: 640, h: 360, src: 'https://cdn.example.com/demo.mp4' },
+        ],
+      }],
+    });
+    const store = new EditorStore(deck, '/tmp/video-speed');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    new Inspector(host, store);
+
+    store.select(['yt']);
+    expect(host.querySelector('.video-playback-options .video-speed-field input')).toBeNull();
+
+    store.select(['mp4']);
+    expect(host.querySelector('.video-playback-options .video-speed-field input')).not.toBeNull();
+  });
+
+  it('preserves linked media on cross-deck paste, blocks external audio in HTML compile, and suppresses print audio fetches', () => {
+    const srcSlide = parseDeck({
+      ...emptyDeck('Clip'),
+      slides: [{
+        id: 's1',
+        name: 'One',
+        elements: [
+          { id: 'img', type: 'image', x: 0, y: 0, w: 100, h: 100, src: 'https://example.com/fig.png' },
+          { id: 'aud', type: 'audio', x: 0, y: 120, w: 72, h: 72, src: 'assets/missing.wav' },
+          { id: 'txt', type: 'text', x: 0, y: 200, w: 100, h: 50, html: '<p>Hi</p>' },
+        ],
+        timeline: [
+          { id: 'b1', trigger: { on: 'click', ref: null, delay: 0 }, action: { type: 'play', target: 'aud', value: null } },
+          { id: 'b2', trigger: { on: 'afterPrev', ref: 'aud', delay: 0 }, action: { type: 'appear', target: 'txt', value: null } },
+        ],
+      }],
+    }).slides[0];
+
+    const payload = { kind: 'slides' as const, slides: [srcSlide] };
+    const dropped = rewriteAssetSrcs(payload, new Map(), { dropUnmapped: true });
+    expect(dropped).toBe(1);
+    expect(payload.slides[0].elements.map((e) => e.id)).toEqual(['img', 'txt']);
+    expect(payload.slides[0].timeline).toEqual([]);
+
+    // External audio is always dropped in HTML compilation, even if the URL was linked on an image.
+    const deckWithLinked = parseDeck({
+      ...emptyDeck('ExtAudio'),
+      slides: [{
+        id: 's1', name: 'One',
+        elements: [{ id: 'e0', type: 'image', x: 0, y: 0, w: 100, h: 100, src: 'https://example.com/media' }],
+      }],
+    });
+    const compiled = slidesFromMeasured(deckWithLinked, [{
+      id: 's1', name: 'One', notes: '', background: { color: null, image: null }, morphFromPrevious: false,
+      nodes: [{
+        tag: 'div', elementId: 'e0', classes: [], dataset: { element: 'audio', src: 'https://example.com/media' },
+        rect: { x: 0, y: 0, w: 72, h: 72 }, rotation: 0, opacity: 1, style: {}, html: '', attrs: {},
+      }],
+    } as any]);
+    expect(compiled[0].elements).toEqual([]);
+
+    // Print audio rendering uses preload="none" and never fetches fallback audio.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      throw new Error('fetch must not run during print');
+    });
+    try {
+      const audioEl = parseDeck({
+        ...emptyDeck('PrintAud'),
+        slides: [{ id: 's1', name: 'One', elements: [{ id: 'a1', type: 'audio', x: 0, y: 0, w: 300, h: 80, src: 'assets/clip.wav', display: 'waveform' }] }],
+      }).slides[0].elements[0];
+      if (audioEl.type !== 'audio') throw new Error('expected audio');
+      const box = renderAudioBody(audioEl, { resolveSrc: (s) => s, live: true, printing: true });
+      const tag = box.querySelector('audio')!;
+      expect(tag.preload).toBe('none');
+      expect(box.dataset.audioLive).toBe('true');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('uses data-canvas as single source of truth in HTML and preserves concurrent HTML rename + editor canvas resize', () => {
+    const deck = twoSlideDeck();
+    const html = slidesToHtml(deck.slides, deck.canvas);
+    // Editing ONLY data-canvas on slide 2's <section> (leaving <style> untouched) changes its measured size.
+    const editedHtml = html.replace(/(<section\b[^>]*?)data-canvas="1200x800"/, '$1data-canvas="1600x900"');
+    const measuredEdited = measureSlides(new JSDOM(editedHtml).window.document);
+    expect(measuredEdited[1].canvas).toEqual({ w: 1600, h: 900 });
+    expect(slidesFromMeasured(deck, measuredEdited)[1].canvas).toEqual({ w: 1600, h: 900 });
+
+    // Concurrent HTML rename + live editor canvas resize both survive merge via carrySlideState.
+    const renamedHtml = html.replace('data-name="Figure 1"', 'data-name="Renamed Figure"');
+    const liveDeck = parseDeck({
+      ...deck,
+      slides: [deck.slides[0], { ...deck.slides[1], canvas: { w: 1000, h: 700 } }],
+    });
+    const measuredRenamed = measureSlides(new JSDOM(renamedHtml).window.document);
+    const compiledRenamed = slidesFromMeasured(liveDeck, measuredRenamed);
+    const bases = pageBases(measuredRenamed);
+    const merged = carrySlideState(liveDeck.slides[1], compiledRenamed[1], bases.get('slide-2'));
+    expect(merged.name).toBe('Renamed Figure');
+    expect(merged.canvas).toEqual({ w: 1000, h: 700 });
   });
 });

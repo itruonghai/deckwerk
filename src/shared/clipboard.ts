@@ -110,8 +110,8 @@ export function collectAssetSrcs(request: ClipboardWriteRequest): string[] {
   const srcs = new Set<string>();
   const fromElements = (elements: SlideElement[]) => {
     for (const el of elements) {
-      // Linked media is an address, not a file to copy into the other deck.
-      if (el.type === 'image' && !isLinkedMediaSrc(el.src)) srcs.add(el.src);
+      // Linked media is an address, not a file to copy into the other deck; audio is always local.
+      if ((el.type === 'image' && !isLinkedMediaSrc(el.src)) || el.type === 'audio') srcs.add(el.src);
       // A web element's page is an asset like a video's file: without it the
       // pasted box shows nothing.
       if (el.type === 'video' || el.type === 'web') {
@@ -155,8 +155,9 @@ export function rewriteAssetSrcs(
   options: RewriteAssetOptions = {},
 ): number {
   let dropped = 0;
-  const optional = (src: string | null): string | null => {
+  const optional = (src: string | null, allowLinked = false): string | null => {
     if (!src) return src;
+    if (allowLinked && isLinkedMediaSrc(src)) return src;
     const mapped = map.get(src);
     if (mapped !== undefined) return mapped;
     if (!options.dropUnmapped) return src;
@@ -166,21 +167,27 @@ export function rewriteAssetSrcs(
   const rewriteElements = (elements: SlideElement[], timeline: TimelineEntry[]) => {
     const removed = new Set<string>();
     for (const el of elements) {
-      if (el.type !== 'image' && el.type !== 'video' && el.type !== 'web') continue;
-      const src = map.get(el.src);
-      if (src === undefined && options.dropUnmapped) {
-        removed.add(el.id);
-        dropped++;
-        continue;
+      if (el.type !== 'image' && el.type !== 'video' && el.type !== 'web' && el.type !== 'audio') continue;
+      const linked = (el.type === 'image' || el.type === 'video') && isLinkedMediaSrc(el.src);
+      if (!linked) {
+        const src = map.get(el.src);
+        if (src === undefined && options.dropUnmapped) {
+          removed.add(el.id);
+          dropped++;
+          continue;
+        }
+        el.src = src ?? el.src;
       }
-      el.src = src ?? el.src;
-      if (el.type !== 'image') el.poster = optional(el.poster);
+      if (el.type === 'video' || el.type === 'web') {
+        el.poster = optional(el.poster, el.type === 'video');
+      }
     }
     if (removed.size === 0) return { elements, timeline };
     return {
       elements: elements.filter((el) => !removed.has(el.id)),
-      // A build that animates a dropped element has nothing left to animate.
-      timeline: timeline.filter((entry) => !removed.has(entry.action.target)),
+      // Drop builds targeting or chained off a dropped element.
+      timeline: timeline.filter((entry) =>
+        !removed.has(entry.action.target) && !(entry.trigger.ref && removed.has(entry.trigger.ref))),
     };
   };
   if (payload.kind === 'elements') {

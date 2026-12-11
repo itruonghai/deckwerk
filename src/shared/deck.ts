@@ -288,6 +288,13 @@ const VideoElement = BaseElement.extend({
   /** Non-destructive in/out points in seconds; `end: null` means end of file. */
   start: z.number().min(0).default(0),
   end: z.number().min(0).nullable().default(null),
+  /**
+   * How fast the clip plays, as a multiple of normal speed (2 = twice as fast,
+   * 0.5 = half). Absent means 1. Non-destructive like the trim: the file is
+   * untouched, `start`/`end` stay in the file's own seconds, and the
+   * presenter's live speed keys multiply it. Read it through `videoSpeed`.
+   */
+  playbackRate: z.number().positive().optional(),
   poster: z.string().nullable().default(null),
   /**
    * Videos on a slide that share a sync group play from one clock while
@@ -330,6 +337,70 @@ const VideoElement = BaseElement.extend({
     .nullable()
     .default(null),
 });
+
+/**
+ * How an audio clip shows on the slide.
+ *
+ * `waveform` draws the clip's waveform with a play button beside it, as audio
+ * results are shown on a project page; the part already played is drawn in
+ * the accent colour. `icon` is what Keynote and PowerPoint do: a speaker icon,
+ * with a small control bar under it while presenting when `controls` is on,
+ * and nothing at all while presenting when it is off.
+ */
+export const AUDIO_DISPLAYS = ['waveform', 'icon'] as const;
+export type AudioDisplay = (typeof AUDIO_DISPLAYS)[number];
+
+const WaveLevel = z.number().int().min(0).max(63);
+
+/**
+ * A sound: music, a voice, a sonified signal. It plays from a build (a new
+ * clip gets a click build that plays it) or from its own play button.
+ */
+const AudioElement = BaseElement.extend({
+  type: z.literal('audio'),
+  src: z.string(),
+  display: z.enum(AUDIO_DISPLAYS).default('waveform'),
+  /**
+   * Whoever is presenting can play, pause and seek the clip themselves: the
+   * waveform's play button and scrubbing, or the icon's control bar.
+   */
+  controls: z.boolean().default(true),
+  /** Play as soon as the clip is on screen, without a build. */
+  autoplay: z.boolean().default(false),
+  loop: z.boolean().default(false),
+  /** Non-destructive in/out points in seconds; `end: null` means end of file. */
+  start: z.number().min(0).default(0),
+  end: z.number().min(0).nullable().default(null),
+  /** As on a video: a multiple of normal speed, absent meaning 1. Read it through `videoSpeed`. */
+  playbackRate: z.number().positive().optional(),
+  /**
+   * The waveform as drawn, measured when the clip was added (shared/audio.ts
+   * `Waveform`): for each of a run of equal slices of the file, how far the
+   * signal reaches above and below the centre line and its RMS loudness, in
+   * whole steps 0..63, the loudest sample being 63. Absent, the renderers
+   * measure it from the file themselves.
+   */
+  waveform: z.object({
+    max: z.array(WaveLevel),
+    min: z.array(WaveLevel),
+    rms: z.array(WaveLevel),
+  }).refine((wave) => wave.min.length === wave.max.length && wave.rms.length === wave.max.length, {
+    message: 'waveform max, min and rms must be the same length',
+  }).optional(),
+  /** Colour of the waveform's played part and of its button; absent, the deck's accent. */
+  color: z.string().nullable().optional(),
+});
+
+/** The speeds a video may play at; Chromium plays 1/16× to 16×, WebKit no wider. */
+export const MIN_VIDEO_SPEED = 0.0625;
+export const MAX_VIDEO_SPEED = 16;
+
+/** The speed a video or audio element plays at, 1 when it stores none. */
+export function videoSpeed(el: { playbackRate?: number }): number {
+  const rate = el.playbackRate;
+  if (rate === undefined || !Number.isFinite(rate) || rate <= 0) return 1;
+  return Math.min(MAX_VIDEO_SPEED, Math.max(MIN_VIDEO_SPEED, rate));
+}
 
 /** The ways a path's stroke can be drawn; the first is the default. */
 export const STROKE_STYLES = ['pen', 'brush', 'pencil', 'marker'] as const;
@@ -483,6 +554,7 @@ export const ElementSchema = z.discriminatedUnion('type', [
   TextElement,
   ImageElement,
   VideoElement,
+  AudioElement,
   ShapeElement,
   HtmlElement,
   WebElement,
@@ -679,6 +751,7 @@ export type TextEl = z.infer<typeof TextElement>;
 export type MediaEffect = z.infer<typeof MediaEffectSchema>;
 export type ImageEl = z.infer<typeof ImageElement>;
 export type VideoEl = z.infer<typeof VideoElement>;
+export type AudioEl = z.infer<typeof AudioElement>;
 export type ShapeEl = z.infer<typeof ShapeElement>;
 export type HtmlEl = z.infer<typeof HtmlElement>;
 export type CodeEl = z.infer<typeof CodeElement>;
@@ -711,12 +784,61 @@ export function sameCanvas(left: Canvas, right: Canvas): boolean {
  * path-annotated message rather than a raw ZodError dump.
  */
 export function parseDeck(raw: unknown): Deck {
-  const result = DeckSchema.safeParse(migrateVideoFragments(migrateDeckMorphDuration(renameRetiredFields(raw))));
+  const result = DeckSchema.safeParse(prepareDeck(raw));
   if (result.success) return result.data;
-  const details = result.error.issues
+  throw invalidDeck(result.error.issues);
+}
+
+function prepareDeck(raw: unknown): unknown {
+  return migrateVideoFragments(migrateDeckMorphDuration(renameRetiredFields(raw)));
+}
+
+function invalidDeck(issues: z.ZodIssue[]): Error {
+  const details = issues
     .map((i) => `  ${i.path.join('.') || '<root>'}: ${i.message}`)
     .join('\n');
-  throw new Error(`deck.json is not valid:\n${details}`);
+  return new Error(`deck.json is not valid:\n${details}`);
+}
+
+/**
+ * A deck to show, never to save: what `parseDeck` reads, except that an
+ * object or a build this version cannot read is left out rather than
+ * refusing the whole deck. Returns what it left out, one line each.
+ *
+ * A player is often older than the deck it shows — a web export's own copy,
+ * an app not yet updated opening a deck from a server — and one slide's
+ * newer build used to leave every slide of the talk black. The editor still
+ * parses strictly: dropping what it cannot read and then saving would lose it.
+ */
+export function parseDeckForPlayback(raw: unknown): { deck: Deck; dropped: string[] } {
+  const prepared = prepareDeck(raw);
+  const dropped: string[] = [];
+  // Each pass drops what the last one failed on; a timeline entry whose
+  // target went with its object is fine, the player skips missing targets.
+  for (let pass = 0; pass < 100; pass += 1) {
+    const result = DeckSchema.safeParse(prepared);
+    if (result.success) return { deck: result.data, dropped };
+    const slides = (prepared as { slides?: unknown }).slides;
+    const doomed = new Map<string, { list: unknown[]; index: number; what: string }>();
+    for (const issue of result.error.issues) {
+      const [root, slideIndex, field, index] = issue.path;
+      const slide = Array.isArray(slides) && typeof slideIndex === 'number'
+        ? slides[slideIndex] as Record<string, unknown> | undefined : undefined;
+      const list = root === 'slides' && slide && (field === 'elements' || field === 'timeline')
+        && typeof index === 'number' && Array.isArray(slide[field]) ? slide[field] as unknown[] : null;
+      if (!list || index as number >= list.length) throw invalidDeck(result.error.issues);
+      const id = (list[index as number] as { id?: unknown } | null)?.id;
+      const what = `slide ${(slideIndex as number) + 1}: ${field === 'elements' ? 'object' : 'build'}`
+        + `${typeof id === 'string' ? ` ${id}` : ''} (${issue.path.slice(4).join('.') || 'itself'}: ${issue.message})`;
+      doomed.set(`${slideIndex}.${field}.${index}`, { list, index: index as number, what });
+    }
+    // Highest index first, so splicing one leaves the others where they were.
+    for (const { list, index, what } of [...doomed.values()].sort((a, b) => b.index - a.index)) {
+      list.splice(index, 1);
+      dropped.push(what);
+    }
+  }
+  throw new Error('deck.json is not valid: too many unreadable objects and builds');
 }
 
 /**

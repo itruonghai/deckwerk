@@ -336,6 +336,10 @@ describe('presenting with a second screen attached', () => {
   let statuses: string[];
   let fullscreenScreens: Array<string | null>;
   let fullscreenRefused: boolean;
+  /** The window manager keeps the window on its screen, whatever screen fullscreen asked for (Hyprland). */
+  let windowStaysPut: boolean;
+  /** Milliseconds before currentScreen follows a fullscreen onto another screen; 0 is at once. */
+  let screenReportDelay: number;
   let permission: string;
   /** What the person answers when the browser asks. */
   let answer: 'allow' | 'deny';
@@ -343,7 +347,7 @@ describe('presenting with a second screen attached', () => {
   let releasePrompt: () => void;
   let screenDetailsCalls: number;
   let activation: { isActive: boolean };
-  let details: { screens: FakeScreen[]; currentScreen: FakeScreen };
+  let details: { screens: FakeScreen[]; currentScreen: FakeScreen } & EventTarget;
 
   function define(target: object, key: string, value: unknown): void {
     Object.defineProperty(target, key, { configurable: true, writable: true, value });
@@ -357,13 +361,15 @@ describe('presenting with a second screen attached', () => {
     statuses = [];
     fullscreenScreens = [];
     fullscreenRefused = false;
+    windowStaysPut = false;
+    screenReportDelay = 0;
     permission = 'granted';
     answer = 'allow';
     screenDetailsCalls = 0;
     promptAnswered = Promise.resolve();
     releasePrompt = () => undefined;
     activation = { isActive: true };
-    details = { screens: [laptop, projector], currentScreen: laptop };
+    details = Object.assign(new EventTarget(), { screens: [laptop, projector], currentScreen: laptop });
 
     vi.stubGlobal('open', (url: string, name: string, features = '') => {
       opened.push({ url, name, features });
@@ -372,17 +378,32 @@ describe('presenting with a second screen attached', () => {
       popups.push(handle);
       return handle as unknown as Window;
     });
-    HTMLElement.prototype.requestFullscreen = vi.fn(function (options?: { screen?: FakeScreen }) {
+    HTMLElement.prototype.requestFullscreen = vi.fn(function (this: HTMLElement, options?: { screen?: FakeScreen }) {
       fullscreenScreens.push(options?.screen?.label ?? null);
-      if (fullscreenRefused) return Promise.reject(new TypeError('refused'));
+      if (fullscreenRefused || !activation.isActive) return Promise.reject(new TypeError('refused'));
+      // A fullscreen onto another screen uses the click up (it still allows
+      // one pop-up, which the stubbed window.open does not police).
+      if (options?.screen) activation.isActive = false;
       // Going fullscreen on the projector moves the editor's window there,
       // and ScreenDetails.currentScreen follows it.
-      if (options?.screen) details.currentScreen = options.screen;
+      const target = options?.screen;
+      if (target && !windowStaysPut) {
+        const move = () => {
+          details.currentScreen = target;
+          details.dispatchEvent(new Event('currentscreenchange'));
+        };
+        if (screenReportDelay > 0) setTimeout(move, screenReportDelay);
+        else move();
+      }
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => this });
       return Promise.resolve();
     }) as unknown as HTMLElement['requestFullscreen'];
     Object.defineProperty(document, 'exitFullscreen', {
       configurable: true,
-      value: vi.fn(() => Promise.resolve()),
+      value: vi.fn(() => {
+        Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => null });
+        return Promise.resolve();
+      }),
     });
     define(window.screen, 'isExtended', true);
     vi.stubGlobal('getScreenDetails', async () => {
@@ -451,12 +472,19 @@ describe('presenting with a second screen attached', () => {
     expect(query(overlayFrame()!.src).get('endSlide')).toBe('3');
   });
 
-  it('sends the audience to the laptop when the editor is on the external monitor', async () => {
+  it('keeps Speaker View on the laptop when the editor is on the external monitor', async () => {
+    // It used to go by the editor window: an editor left on the projector
+    // put the slides on the laptop and Speaker View on the projector.
     details.currentScreen = projector;
     await startPresenting('talk', 0, seed);
 
+    // Editor left on projector: opens Speaker View pop-up on the laptop FIRST
+    // (never from fullscreen), then mounts audience on the projector tab.
+    expect(opened).toHaveLength(1);
+    expect(query(opened[0].url).get('role')).toBe('speaker');
     expect(opened[0].features).toBe('popup,left=0,top=25,width=1512,height=957');
-    expect(fullscreenScreens).toEqual([]);
+    expect(query(overlayFrame()!.src).get('role')).toBeNull();
+    expect(fullscreenScreens).toEqual([null]);
   });
 
   it('closes the projector window when the show ends', async () => {
@@ -529,7 +557,7 @@ describe('presenting with a second screen attached', () => {
     releasePrompt();
     await started;
 
-    // One-screen Speaker View: audience in a window of its own, speaker in the tab.
+    // One-screen Speaker View: audience in a window of its own, speaker in the tab (never fullscreen).
     expect(fullscreenScreens).toEqual([]);
     expect(opened).toHaveLength(1);
     expect(opened[0].features).toMatch(/^popup,/);

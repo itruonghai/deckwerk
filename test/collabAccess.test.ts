@@ -107,9 +107,9 @@ describe('collab server access control', () => {
 
   it('reports the caller identity in /api/config', async () => {
     const alice = await api('/api/config', { headers: asUser(ALICE, 'Alice A') });
-    expect(alice.body.access).toEqual({ user: ALICE, name: 'Alice A', admin: false });
+    expect(alice.body.access).toEqual({ user: ALICE, name: 'Alice A', admin: false, guest: false });
     const admin = await api('/api/config');
-    expect(admin.body.access).toEqual({ user: ADMIN, name: ADMIN, admin: true });
+    expect(admin.body.access).toEqual({ user: ADMIN, name: ADMIN, admin: true, guest: false });
   });
 
   it('filters the deck list per identity and annotates ownership', async () => {
@@ -373,6 +373,12 @@ describe('collab server view-only access', () => {
     const response = await fetch(`${base}${path}`, init);
     return { status: response.status, body: await response.json().catch(() => null) as any };
   };
+
+  it('lists what a public deck lets everyone do, for the picker\'s Public only view', async () => {
+    const rows = (await api('/api/decks', { headers: asUser(ALICE) })).body as any[];
+    expect(rows.find((deck) => deck.id === 'readable')).toMatchObject({ visibility: 'public', publicRole: 'view' });
+    expect(rows.find((deck) => deck.id === 'alices-deck')).toMatchObject({ visibility: 'private' });
+  });
 
   it('reports the caller role on the deck named in /api/config', async () => {
     expect((await api('/api/config?deck=alices-deck', { headers: asUser(BOB) })).body.access)

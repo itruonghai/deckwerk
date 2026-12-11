@@ -19,6 +19,7 @@ import { deckLinkedMedia } from './linkedMedia.js';
 import { normalizeHtmlLineHeights, normalizeStyleLineHeight } from './lineHeight.js';
 import { compareDataAttrs, compareFromDataset, syncLengthFromDataset } from './compare.js';
 import { mediaFragmentTrim, withoutFragment } from './mediaFragment.js';
+import { AUDIO_BOX, decodeWaveform, encodeWaveform } from './audio.js';
 import { layoutMaster, placeNewPlaceholders, syncSlideWithLayoutMaster, type FixedLayout } from './layoutMasters.js';
 import {
   cssMediaBorder,
@@ -246,6 +247,14 @@ export function slidesToHtml(
   const body = blank > 0
     ? Array.from({ length: blank }, () => BLANK_SECTION).join('\n')
     : slides.map((slide) => slideToHtml(slide, canvas)).join('\n');
+  const customCanvasRules = [...new Set(slides
+    .filter((slide) => slide.canvas && (slide.canvas.w !== canvas.w || slide.canvas.h !== canvas.h))
+    .map((slide) => `${slide.canvas!.w}x${slide.canvas!.h}`))]
+    .map((key) => {
+      const [w, h] = key.split('x');
+      return `section.slide[data-canvas="${key}"] { width: ${w}px; height: ${h}px; }`;
+    })
+    .join('\n  ');
   const title = blank > 0
     ? `${blank} new slide${blank === 1 ? '' : 's'}`
     : (slides.length === 1 ? slides[0].name || slides[0].id : `${slides.length} slides`);
@@ -258,7 +267,7 @@ export function slidesToHtml(
 ${blank > 0 ? BLANK_RULES : `<!-- ${SCOPE_MARKER}${scope} -->\n${SCOPE_RULES}`}
 <title>${escape(title)}</title>
 <base href="${escape(options.base ?? '../')}">
-<style>${authoringCss(canvas)}</style>
+<style>${authoringCss(canvas)}${customCanvasRules ? `\n  ${customCanvasRules}\n` : ''}</style>
 <style>${options.typeCss ?? ''}</style>
 ${authoringListStyle(options.typeCss ?? '')}
 <link rel="stylesheet" href="${escape(options.theme ?? 'theme.css')}">
@@ -972,6 +981,10 @@ function mergedWithConcurrentEdits(
       else (slide as Record<string, unknown>)[key] = structuredClone(current[key]);
     }
   }
+  if (base.canvas && canvasFingerprint(current) !== base.canvas && canvasFingerprint(page) === base.canvas) {
+    if (current.canvas === undefined) delete slide.canvas;
+    else slide.canvas = structuredClone(current.canvas);
+  }
   return { slide, theirBuilds };
 }
 
@@ -1228,6 +1241,8 @@ export interface SlideBase {
   slide: string;
   /** The slide's own properties (name, background, layout, Morph). */
   props: string;
+  /** Independent fingerprint of `slide.canvas` so concurrent resize and rename merge cleanly. */
+  canvas?: string;
   /** Every object the slide held. */
   ids: string[];
   elements: Map<string, ElementBase>;
@@ -1264,7 +1279,11 @@ function parseStateBase(value: string | undefined): StateBase | undefined {
   return match ? { notes: match[1], skipped: match[2] === '1', timeline: match[3] } : undefined;
 }
 
-const SLIDE_PROPS = ['name', 'canvas', 'background', 'layout', 'morphFromPrevious', 'morphDuration'] as const;
+const SLIDE_PROPS = ['name', 'background', 'layout', 'morphFromPrevious', 'morphDuration'] as const;
+
+function canvasFingerprint(slide: Slide): string {
+  return fingerprint(sortedJson(slide.canvas ?? null)!);
+}
 
 export function slideBase(slide: Slide): SlideBase {
   const elements = new Map(slide.elements.map((element) => [element.id, {
@@ -1272,13 +1291,15 @@ export function slideBase(slide: Slide): SlideBase {
     box: baseBox(element),
   }]));
   const props = propsFingerprint(slide);
+  const canvas = canvasFingerprint(slide);
   const ranked = [...slide.elements]
     .map((element, index) => ({ element, index }))
     .sort((a, b) => a.element.z - b.element.z || a.index - b.index)
     .map(({ element }) => `${element.id}:${elements.get(element.id)!.content}@${elements.get(element.id)!.box.join(',')}`);
   return {
-    slide: fingerprint(`${props}|${ranked.join('|')}|${sortedJson(slide.timeline)}`),
+    slide: fingerprint(`${props}|${canvas}|${ranked.join('|')}|${sortedJson(slide.timeline)}`),
     props,
+    canvas,
     ids: slide.elements.map((element) => element.id),
     elements,
   };
@@ -1355,7 +1376,7 @@ export function pageStampOf(slides: Slide[]): PageStamp {
   for (const slide of slides) {
     const base = slideBase(slide);
     stamp[slide.id] = {
-      slide: `${base.slide}.${base.props}.${stateBase(slide)}`,
+      slide: `${base.slide}.${base.props}.${stateBase(slide)}.${base.canvas ?? ''}`,
       ids: JSON.stringify(base.ids),
       elements: Object.fromEntries([...base.elements].map(([id, element]) =>
         [id, `${element.content}@${element.box.join(',')}`])),
@@ -1381,7 +1402,7 @@ export function pageBases(measured: MeasuredSlide[]): Map<string, SlideBase> {
       ...(buildOrder.size > 0 ? { buildOrder } : {}),
     };
     const unrecorded = { slide: '', props: '', ids: [], elements: new Map(), ...stated };
-    const [whole, props, state] = (slide.base ?? '').split('.');
+    const [whole, props, state, canvas] = (slide.base ?? '').split('.');
     if (!whole || !props) {
       if (Object.keys(stated).length > 0) bases.set(slide.id, unrecorded);
       continue;
@@ -1402,7 +1423,15 @@ export function pageBases(measured: MeasuredSlide[]): Map<string, SlideBase> {
       elements.set(node.elementId, { content: match[1], box });
     }
     const recorded = parseStateBase(state);
-    bases.set(slide.id, { slide: whole, props, ids, elements, ...(recorded ? { state: recorded } : {}), ...stated });
+    bases.set(slide.id, {
+      slide: whole,
+      props,
+      ...(canvas ? { canvas } : {}),
+      ids,
+      elements,
+      ...(recorded ? { state: recorded } : {}),
+      ...stated,
+    });
   }
   return bases;
 }
@@ -1611,13 +1640,16 @@ function withoutUnlistedExternalMedia(slide: Slide, allowed: ReadonlySet<string>
   const unlisted = (src: string | null | undefined): boolean =>
     typeof src === 'string' && fetchable(src) && !allowed.has(src);
 
-  const elements = slide.elements.filter((element) =>
-    !((element.type === 'image' || element.type === 'video') && unlisted(element.src)));
+  const elements = slide.elements.filter((element) => {
+    if (element.type === 'audio' && fetchable(element.src)) return false;
+    return !((element.type === 'image' || element.type === 'video') && unlisted(element.src));
+  });
   const removed = new Set(slide.elements.filter((element) => !elements.includes(element)).map((element) => element.id));
   return {
     ...slide,
     background: unlisted(slide.background.image) ? { ...slide.background, image: null } : slide.background,
-    timeline: removed.size === 0 ? slide.timeline : slide.timeline.filter((entry) => !removed.has(entry.action.target)),
+    timeline: removed.size === 0 ? slide.timeline : slide.timeline.filter((entry) =>
+      !removed.has(entry.action.target) && !(entry.trigger.ref && removed.has(entry.trigger.ref))),
     elements: elements.map((element) => {
       const style = Object.fromEntries(Object.entries(element.style).map(([key, value]) => [key, scrubCss(value)]));
       if (element.type === 'video' && unlisted(element.poster)) return { ...element, style, poster: null };
@@ -1917,6 +1949,7 @@ function elementFromMeasured(
       poster: node.dataset.poster ?? null,
       ...(node.dataset.syncGroup ? { syncGroup: node.dataset.syncGroup } : {}),
       ...syncLengthFromDataset(node.dataset),
+      ...playbackRateFrom(node.dataset.playbackRate),
     };
   }
 
@@ -1952,6 +1985,7 @@ function elementFromMeasured(
       sourceBox: cropFrom(node.dataset.crop),
       ...(node.dataset.syncGroup ? { syncGroup: node.dataset.syncGroup } : {}),
       ...syncLengthFromDataset(node.dataset),
+      ...playbackRateFrom(node.dataset.playbackRate),
     };
   }
 
@@ -2002,6 +2036,30 @@ function elementFromMeasured(
   // else rides on data attributes, because the page itself never enters the
   // measuring frame (the sanitizer strips frames, and nothing inside one is a
   // slide object anyway).
+  if (node.dataset.element === 'audio') {
+    const [start, end] = trimOf(node.dataset.trim, node.dataset.src ?? '');
+    const display = node.dataset.display === 'icon' ? 'icon' as const : 'waveform' as const;
+    // A sliver (a bare `<audio>` the measuring walk had to open up) takes the
+    // box a clip of its kind is born with, where it stood.
+    const sized = base.w >= 8 && base.h >= 8 ? {} : { w: AUDIO_BOX[display].w, h: AUDIO_BOX[display].h };
+    const waveform = decodeWaveform(node.dataset.waveform);
+    return {
+      ...base,
+      ...sized,
+      type: 'audio',
+      src: withoutFragment(node.dataset.src ?? ''),
+      display,
+      controls: node.dataset.controls !== 'false',
+      autoplay: node.dataset.autoplay === 'true',
+      loop: node.dataset.loop === 'true',
+      start,
+      end,
+      ...playbackRateFrom(node.dataset.playbackRate),
+      ...(waveform ? { waveform } : {}),
+      ...(node.dataset.color ? { color: node.dataset.color } : {}),
+    };
+  }
+
   if (node.dataset.element === 'web') {
     return {
       ...base,
@@ -2232,11 +2290,7 @@ export function slideToHtml(slide: Slide, canvas: { w: number; h: number }): str
   // a picture behind it is not one whose background can be summarised as a
   // colour. Sizing matches what the player does with the same two fields.
   const effectiveCanvas = slide.canvas ?? canvas;
-  const customCanvas = slide.canvas !== undefined
-    && (slide.canvas.w !== canvas.w || slide.canvas.h !== canvas.h);
   const declarations = [
-    customCanvas ? `width:${effectiveCanvas.w}px` : '',
-    customCanvas ? `height:${effectiveCanvas.h}px` : '',
     slide.background.color ? `background-color:${slide.background.color}` : '',
     slide.background.image
       ? `background-image:url("${escape(slide.background.image)}")`
@@ -2406,7 +2460,8 @@ function elementToHtml(
         + `${element.autoplay ? ' autoplay' : ''}${element.controls ? ' controls' : ''}`;
       const trim = ` data-trim="${element.start},${element.end ?? ''}"`
         + (element.syncGroup ? ` data-sync-group="${escape(element.syncGroup)}"` : '')
-        + (element.syncLength ? ` data-sync-length="${element.syncLength}"` : '');
+        + (element.syncLength ? ` data-sync-length="${element.syncLength}"` : '')
+        + (element.playbackRate !== undefined ? ` data-playback-rate="${element.playbackRate}"` : '');
       if (element.sourceBox) {
         return `  <div ${attrs} data-element="video"`
           + ` data-src="${escape(element.src)}" data-fit="${element.fit}"${trim}`
@@ -2482,6 +2537,22 @@ function elementToHtml(
           : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;`
             + `font:24px system-ui,sans-serif;color:#667;background:#eef0f3;border:2px dashed #99a;box-sizing:border-box;">`
             + `web page: ${escape(element.title || element.src)}</div>`)
+        + '</div>';
+    case 'audio':
+      // The player draws the waveform or the icon; a page shows the browser's
+      // own player in the box instead, so the file can be listened to. The
+      // data attributes are the element: edit those.
+      return `  <div ${attrs} data-element="audio" data-src="${escape(element.src)}"`
+        + ` data-display="${element.display}"`
+        + ` data-controls="${element.controls}"`
+        + `${element.autoplay ? ' data-autoplay="true"' : ''}`
+        + `${element.loop ? ' data-loop="true"' : ''}`
+        + (element.start > 0 || element.end !== null ? ` data-trim="${element.start},${element.end ?? ''}"` : '')
+        + (element.playbackRate !== undefined ? ` data-playback-rate="${element.playbackRate}"` : '')
+        + attr('data-color', element.color ?? null)
+        + (element.waveform?.max.length ? ` data-waveform="${encodeWaveform(element.waveform)}"` : '')
+        + ` ${styleAttr(position, inline)}>`
+        + notAnObject(`<audio controls preload="none" src="${escape(element.src)}" style="display:block;width:100%;"></audio>`)
         + '</div>';
     case 'code':
       return codeElementToHtml(element, attrs, styleAttr, position, inline, lineBuilds);
@@ -2829,6 +2900,15 @@ function trimOf(spec: string | undefined, src: string): [number, number | null] 
   if (spec) return trimFrom(spec);
   const fragment = mediaFragmentTrim(src);
   return fragment ? [fragment.start, fragment.end] : [0, null];
+}
+
+/**
+ * A video's speed from `data-playback-rate` ("2", "0.5", also "2x"). No
+ * attribute, or one that does not read as a speed, stores nothing: normal speed.
+ */
+function playbackRateFrom(spec: string | undefined): { playbackRate?: number } {
+  const rate = Number.parseFloat(spec?.trim() ?? '');
+  return Number.isFinite(rate) && rate > 0 ? { playbackRate: rate } : {};
 }
 
 function boxAttr(box: { x: number; y: number; w: number; h: number }): string {

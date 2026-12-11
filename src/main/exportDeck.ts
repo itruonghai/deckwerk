@@ -7,6 +7,7 @@ import { isLinkedMediaSrc } from '@shared/linkedMedia.js';
 import { loadTheme, resolveAsset } from './deckStore.js';
 import { encodeImageWebp, probeImage, probeMedia, transcodeVideoForWeb } from './ffmpeg.js';
 import { copyFileStreamed } from './copyFileStreamed.js';
+import { exportPlayerDir, exportPlayerUnavailableReason } from './exportPlayer.js';
 import { writeFileNamed } from './writeFailure.js';
 
 /**
@@ -24,37 +25,15 @@ import { writeFileNamed } from './writeFailure.js';
  */
 
 /**
- * Where the export player bundle lives, in dev and when packaged.
- *
- * `DECKWERK_EXPORT_PLAYER_DIR` names a built player folder outright: a test
- * exports with the player it built from this checkout's sources (never
- * whatever `out/` was last built by hand), or with a stub when the export is
- * meant to fail before anything loads it.
- */
-function playerBundleDir(): string {
-  const named = process.env.DECKWERK_EXPORT_PLAYER_DIR;
-  if (named) return named;
-  const candidates = [
-    join(import.meta.dirname, '../export'),
-    join(import.meta.dirname, '../../out/export'),
-    join(process.cwd(), 'out/export'),
-  ];
-  return candidates.find((dir) => existsSync(join(dir, 'player.js'))) ?? candidates[0];
-}
-
-/**
  * Why a web export cannot run right now, or null when it can.
  *
- * The export player is a build artefact rather than source, so a checkout that
- * has not run `npm run build:export` — or a server deployed without it — can
- * only find out by trying. Callers that hand the result straight to a browser
- * download need to know before they start writing bytes.
+ * The export player is a build artefact (src/main/exportPlayer.ts): a
+ * checkout builds its own on demand, but a server or app deployed without
+ * one can only find out by trying. Callers that hand the result straight to
+ * a browser download need to know before they start writing bytes.
  */
 export function webExportUnavailableReason(): string | null {
-  const playerJs = join(playerBundleDir(), 'player.js');
-  return existsSync(playerJs)
-    ? null
-    : `Export player bundle not found at ${playerJs}. Run: npm run build:export`;
+  return exportPlayerUnavailableReason();
 }
 
 export interface WebExportOptions {
@@ -137,7 +116,7 @@ export async function exportDeck(
 ): Promise<WebExportResult> {
   const unavailable = webExportUnavailableReason();
   if (unavailable) throw new Error(unavailable);
-  const bundleDir = playerBundleDir();
+  const bundleDir = await exportPlayerDir();
   const playerJs = join(bundleDir, 'player.js');
   const quality = options.quality ?? 'original';
   const profile = PROFILES[quality];
@@ -414,6 +393,9 @@ export function playedRange(deck: Deck, rel: string): PlayedRange | null {
   for (const slide of deck.slides) {
     for (const el of slide.elements) {
       if (el.type === 'html' && (el.html.includes(rel) || (el.css ?? '').includes(rel))) return null;
+      // If an audio element shares the same source file, keep the clip whole
+      // so trimming for a video never truncates the audio element.
+      if (el.type === 'audio' && el.src === rel) return null;
       if (el.type !== 'video' || el.src !== rel) continue;
       if (el.end === null || el.end === undefined || el.end <= (el.start ?? 0)) return null;
       shown = true;
@@ -516,6 +498,7 @@ export function referencedAssets(deck: Deck): Set<string> {
     if (slide.background.image) wanted.add(slide.background.image);
     for (const el of slide.elements) {
       if ((el.type === 'image' || el.type === 'video') && !isLinkedMediaSrc(el.src)) wanted.add(el.src);
+      if (el.type === 'audio') wanted.add(el.src);
       if (el.type === 'video' && el.poster && !isLinkedMediaSrc(el.poster)) wanted.add(el.poster);
       if (el.type === 'web') {
         wanted.add(el.src);
@@ -590,6 +573,14 @@ export function rewriteAssetReferences(
         ? { ...original, style: Object.fromEntries(Object.entries(original.style).map(([k, v]) => [k, swapInSource(v)])) }
         : original;
       if (el.type === 'image') return { ...el, src: swap(el.src) as string };
+      if (el.type === 'audio') {
+        return {
+          ...el,
+          src: swap(el.src) as string,
+          start: shift(el.src, el.start) ?? el.start,
+          end: shift(el.src, el.end) ?? el.end,
+        };
+      }
       if (el.type === 'video') {
         return {
           ...el,

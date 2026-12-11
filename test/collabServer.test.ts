@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
@@ -10,6 +9,7 @@ import { saveDeck } from '../src/main/deckStore.js';
 import { COLLAB_PROTOCOL_VERSION, ServerMessageSchema, type ClientMessage, type ServerMessage } from '../src/shared/collab.js';
 import { contentKeyOfFile, renditionPath } from '../src/server/streamingRenditions.js';
 import { startCollabServer, type RunningCollabServer } from '../src/server/collabServer.js';
+import { LocalAgentRegistry } from '../src/server/localAgents.js';
 
 const DECK_ID = 'demo';
 
@@ -238,7 +238,7 @@ describe('collab server', () => {
     expect(txn.txnId).toBe('ghost');
   });
 
-  it('broadcasts a resync deck on genuine external writes but not on its own autosave', async () => {
+  it('merges a genuine external write in as a transaction, but not its own autosave', async () => {
     const a = await connect('A');
     a.client.send({
       kind: 'txn', txnId: 't1', baseSeq: 0, label: 'rename',
@@ -252,9 +252,14 @@ describe('collab server', () => {
 
     const external = parseDeck({ ...emptyDeck('External'), slides: [{ id: 'sX', name: 'X' }] });
     await saveDeck(deckDir, external);
-    const deckMsg = await a.client.nextOfKind('deck');
-    expect(deckMsg.reason).toBe('external-edit');
-    expect(deckMsg.deck.title).toBe('External');
+    // Not a whole deck that would drop what a client has not had confirmed:
+    // the difference, replayed like anybody's edit.
+    const merged = await a.client.nextOfKind('txn');
+    expect(merged.byClientId).toBe('disk');
+    expect(merged.ops).toContainEqual({ op: 'updateDeck', title: 'External' });
+    const live = await (await fetch(`http://127.0.0.1:${server.port}/api/deck?deck=${DECK_ID}`)).json() as { title: string; slides: Array<{ id: string }> };
+    expect(live.title).toBe('External');
+    expect(live.slides.map((slide) => slide.id)).toEqual(['sX']);
   });
 
   it('relays presence and cursor to other clients only, and peerLeft on disconnect', async () => {
@@ -297,6 +302,7 @@ describe('collab server', () => {
       state: {
         clientId: 'agent-http',
         name: 'Agent',
+        agent: true,
         activeSlideId: 's2',
         selectedSlideIds: ['s2'],
       },
@@ -307,6 +313,33 @@ describe('collab server', () => {
       clientId: 'agent-http',
       activeSlideId: 's2',
     }));
+  });
+
+  it('moves a connected bridge\'s own chip instead of adding a "Your agent" one', async () => {
+    await server.close();
+    server = await startCollabServer({
+      rootDir, port: 0, host: '127.0.0.1', localAgents: new LocalAgentRegistry(),
+    });
+    const observer = await connect('Host');
+    const bridge = new TestClient(server.port, DECK_ID);
+    clients.push(bridge);
+    await bridge.open();
+    bridge.send({ kind: 'hello', version: COLLAB_PROTOCOL_VERSION, name: 'bridge', agentFor: 'participant-1' });
+    const bridgeWelcome = await bridge.nextOfKind('welcome');
+    await observer.client.nextOfKind('presence');
+
+    const rendered = await fetch(
+      `http://127.0.0.1:${server.port}/api/render-slide?deck=${DECK_ID}&slideId=s2`,
+    );
+    expect(rendered.status).toBe(200);
+    const moved = await observer.client.nextOfKind('presence');
+    expect(moved.state).toMatchObject({
+      clientId: bridgeWelcome.clientId, agent: true, activeSlideId: 's2', selectedSlideIds: ['s2'],
+    });
+
+    const latePeer = await connect('Late peer');
+    expect(latePeer.welcome.peers.map((peer) => peer.clientId)).not.toContain('agent-http');
+    expect(latePeer.welcome.peers.map((peer) => peer.name)).not.toContain('Your agent');
   });
 
   it('serves deck assets with Range support, confined to the deck folder', async () => {
@@ -642,10 +675,6 @@ describe('collab server', () => {
 
   /* --- self-contained web export ----------------------------------------- */
 
-  // The exported player is a build artefact (`npm run build:export`), so the
-  // full download is gated on it; the guard rails around it are not.
-  const webExportBundle = existsSync(join(process.cwd(), 'out', 'export', 'player.js'));
-
   const exportUrl = (query: string) =>
     `http://127.0.0.1:${server.port}/api/export/web?${query}`;
 
@@ -665,13 +694,13 @@ describe('collab server', () => {
     expect((await fetch(exportUrl('probe=1'))).status).toBe(400);
   });
 
-  it.skipIf(!webExportBundle)('answers the probe before any bytes move', async () => {
+  it('answers the probe before any bytes move', async () => {
     const response = await fetch(exportUrl(`deck=${DECK_ID}&probe=1`));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
   });
 
-  it.skipIf(!webExportBundle)('exports the live session as a self-contained web bundle', async () => {
+  it('exports the live session as a self-contained web bundle', async () => {
     // An edit that has not been written to disk still belongs in the export:
     // the bundle is what everyone currently sees, not what was last saved.
     const { client, welcome } = await connect('Exporter');

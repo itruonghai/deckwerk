@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   audienceWindowFeatures,
-  chooseAudienceScreen,
+  chooseScreens,
   decideAfterScreenDetails,
   fillScreenFeatures,
   mayUseSecondScreen,
@@ -53,26 +53,35 @@ describe('whether Present looks for a second screen', () => {
   });
 });
 
-describe('choosing the audience screen', () => {
-  it('puts the audience on the screen the editor is not on', () => {
-    expect(chooseAudienceScreen([laptop, projector], laptop)).toBe(projector);
-    expect(chooseAudienceScreen([laptop, projector], projector)).toBe(laptop);
+describe('choosing the audience and Speaker View screens', () => {
+  it('keeps Speaker View on the laptop and the audience on the projector, wherever the editor is', () => {
+    expect(chooseScreens([laptop, projector], laptop)).toEqual({ audience: projector, speaker: laptop });
+    // The editor window left on the projector used to swap them: the slides
+    // on the laptop, Speaker View on the projector.
+    expect(chooseScreens([projector, laptop], projector)).toEqual({ audience: projector, speaker: laptop });
   });
 
-  it('prefers an external screen to the laptop when there are three', () => {
-    expect(chooseAudienceScreen([laptop, monitor, projector], monitor)).toBe(projector);
-    expect(chooseAudienceScreen([laptop, projector, monitor], laptop)).toBe(projector);
+  it('puts the audience on the external screen the editor is not on when there are three', () => {
+    expect(chooseScreens([laptop, monitor, projector], monitor)).toEqual({ audience: projector, speaker: laptop });
+    expect(chooseScreens([laptop, projector, monitor], laptop)).toEqual({ audience: projector, speaker: laptop });
+  });
+
+  it('goes by the editor window when no screen says it is the laptop\'s', () => {
+    const left = { ...monitor, isInternal: undefined };
+    const right = { ...projector, isInternal: undefined };
+    expect(chooseScreens([left, right], left)).toEqual({ audience: right, speaker: left });
+    expect(chooseScreens([left, right], right)).toEqual({ audience: left, speaker: right });
   });
 
   it('has nothing to offer when only the editor screen is left', () => {
-    expect(chooseAudienceScreen([laptop], laptop)).toBeNull();
-    expect(chooseAudienceScreen([], laptop)).toBeNull();
+    expect(chooseScreens([laptop], laptop)).toBeNull();
+    expect(chooseScreens([], laptop)).toBeNull();
   });
 
   it('recognises the editor screen by its position when it is a different object', () => {
     // ScreenDetails hands out live objects; a copy of the same screen must not
     // count as "another" screen and put the audience on top of the editor.
-    expect(chooseAudienceScreen([laptop, projector], { ...laptop })).toBe(projector);
+    expect(chooseScreens([laptop, projector], { ...laptop })).toEqual({ audience: projector, speaker: laptop });
   });
 });
 
@@ -100,7 +109,7 @@ describe('after asking for the screens', () => {
 
   it('presents on two screens while the click still counts', () => {
     expect(decideAfterScreenDetails({ details, home: laptop, activationLive: true }))
-      .toEqual({ kind: 'two-screens', audience: projector, home: laptop });
+      .toEqual({ kind: 'two-screens', audience: projector, speaker: laptop });
   });
 
   it('starts nothing once the click no longer counts, whatever the answer', () => {
