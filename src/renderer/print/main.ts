@@ -21,7 +21,7 @@ void (async () => {
 
   const { deck } = session;
   const pageRule = document.createElement('style');
-  pageRule.textContent = printPageRule(deck);
+  pageRule.textContent = printPageRule(deck, { slideFilter, includeHidden });
   document.head.appendChild(pageRule);
 
   const pages = buildPrintPages(document.getElementById('pages')!, {

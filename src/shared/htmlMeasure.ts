@@ -1855,6 +1855,19 @@ export function measureSlides(doc: Document): MeasuredSlide[] {
     collect(root, { spec: null });
 
     root.classList.add('slide');
+    const parsedDataCanvas = (() => {
+      const raw = root.dataset.canvas?.trim();
+      if (!raw) return null;
+      const match = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/.exec(raw);
+      if (!match) return null;
+      const w = Number(match[1]);
+      const h = Number(match[2]);
+      return Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 ? { w, h } : null;
+    })();
+    if (parsedDataCanvas) {
+      if (!root.style.width) root.style.width = `${parsedDataCanvas.w}px`;
+      if (!root.style.height) root.style.height = `${parsedDataCanvas.h}px`;
+    }
     for (const node of objects) {
       if (synthetic.has(node)) continue;
       // A hand-authored `<table>` is a deck table, not an inert HTML region.
@@ -2096,9 +2109,26 @@ export function measureSlides(doc: Document): MeasuredSlide[] {
       warnings.push(`${where}the slide's CSS background is a layered or gradient paint the deck background `
         + 'cannot hold, so it was kept as an HTML fallback behind the slide\'s objects.');
     }
+    const measuredCanvas = (() => {
+      if (origin.width > 0 && origin.height > 0) {
+        return {
+          w: Math.round(origin.width * 100) / 100,
+          h: Math.round(origin.height * 100) / 100,
+        };
+      }
+      const inlineW = /^(\d+(?:\.\d+)?)px$/i.exec(root.style.width.trim());
+      const inlineH = /^(\d+(?:\.\d+)?)px$/i.exec(root.style.height.trim());
+      if (inlineW && inlineH) {
+        const w = Number(inlineW[1]);
+        const h = Number(inlineH[1]);
+        if (w > 0 && h > 0) return { w, h };
+      }
+      return parsedDataCanvas;
+    })();
     return {
       id: root.dataset.slideId ?? null,
       name: root.dataset.name ?? '',
+      ...(measuredCanvas ? { canvas: measuredCanvas } : {}),
       notes: stateOf(root, 'notes') ?? root.dataset.notes ?? '',
       ...(stateOf(root, 'notes') === undefined && root.dataset.notes === undefined ? { notesAbsent: true } : {}),
       ...(root.dataset.skipped !== undefined

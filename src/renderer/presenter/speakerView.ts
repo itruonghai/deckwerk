@@ -245,7 +245,8 @@ export function createSpeakerView(options: SpeakerViewOptions): SpeakerView {
         const stage = target.querySelector<HTMLElement>('.stage');
         if (!stage) continue;
         const bounds = target.getBoundingClientRect();
-        applyStageScale(stage, deck, { w: bounds.width, h: bounds.height });
+        const slide = deck.slides.find((candidate) => candidate.id === stage.dataset.slideId);
+        applyStageScale(stage, deck, { w: bounds.width, h: bounds.height }, slide);
       }
     });
   }
@@ -344,11 +345,12 @@ export function createSpeakerView(options: SpeakerViewOptions): SpeakerView {
     if (!slide) return;
     const stage = document.createElement('div');
     stage.className = 'stage';
+    stage.dataset.slideId = slide.id;
     stage.appendChild(renderSlide(slide, { resolveSrc, mediaPreload: 'metadata', deferVideoSrc: true }));
     target.appendChild(stage);
     applyStaticSlideState(stage, slide, resolveState(slide, step));
     const bounds = target.getBoundingClientRect();
-    applyStageScale(stage, deck!, { w: bounds.width, h: bounds.height });
+    applyStageScale(stage, deck!, { w: bounds.width, h: bounds.height }, slide);
     for (const video of stage.querySelectorAll('video')) video.pause();
     // Large JPEGs otherwise paint their first decoded scanlines as a thin strip
     // before the complete bitmap is ready. Keep both current and next previews
@@ -460,7 +462,8 @@ export function createSpeakerView(options: SpeakerViewOptions): SpeakerView {
       const stage = thumbnail.querySelector<HTMLElement>('.stage');
       if (!stage || !deck) continue;
       const bounds = thumbnail.getBoundingClientRect();
-      applyStageScale(stage, deck, { w: bounds.width, h: bounds.height });
+      const slide = deck.slides.find((candidate) => candidate.id === stage.dataset.slideId);
+      applyStageScale(stage, deck, { w: bounds.width, h: bounds.height }, slide);
     }
     const current = overviewList.querySelector<HTMLElement>('[aria-current="true"]');
     current?.scrollIntoView?.({ block: 'nearest' });
@@ -530,7 +533,8 @@ export function createSpeakerView(options: SpeakerViewOptions): SpeakerView {
         const stage = thumbnail.querySelector<HTMLElement>('.stage');
         if (!stage) continue;
         const bounds = thumbnail.getBoundingClientRect();
-        applyStageScale(stage, deck, { w: bounds.width, h: bounds.height });
+        const slide = deck.slides.find((candidate) => candidate.id === stage.dataset.slideId);
+        applyStageScale(stage, deck, { w: bounds.width, h: bounds.height }, slide);
       }
     },
     tick,

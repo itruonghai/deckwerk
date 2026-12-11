@@ -175,6 +175,9 @@ const ELEMENT_PROPERTIES: Record<SlideElement['type'], PropertyDoc[]> = {
 
 const SLIDE_PROPERTIES: PropertyDoc[] = [
   { path: 'name', type: 'string', description: 'Slide name shown in the outline.', example: 'Method overview' },
+  { path: 'canvas', type: '{w,h}|null', description: 'Optional per-slide canvas size override in pixels; set to null or unset to inherit deck.canvas.', example: { w: 1200, h: 800 } },
+  { path: 'canvas.w', type: 'positive number', description: 'Per-slide canvas width in pixels.', example: 1200 },
+  { path: 'canvas.h', type: 'positive number', description: 'Per-slide canvas height in pixels.', example: 800 },
   { path: 'background.color', type: 'CSS color|null', description: 'Slide background color; null uses the theme.', example: '#101218' },
   { path: 'background.image', type: 'deck-relative asset path|null', description: 'Slide background image.', example: 'assets/background.png' },
   { path: 'notes', type: 'string', description: 'Speaker notes.', example: 'Emphasize the scaling result.' },
@@ -238,7 +241,16 @@ export function applyNativeEdits(input: Deck, rawEdits: unknown): NativeEditResu
       if (!slide) throw new Error(`unknown slide ${edit.slideId}`);
       affectedSlideIds.add(slide.id);
       if (edit.target === 'slide') {
-        patchObject(slide as unknown as Record<string, unknown>, edit.set, edit.unset, (path) => allowedSlidePath(path));
+        const set = { ...edit.set };
+        const unset = [...edit.unset];
+        if (Object.prototype.hasOwnProperty.call(set, 'canvas') && set.canvas === null) {
+          delete set.canvas;
+          if (!unset.includes('canvas')) unset.push('canvas');
+        }
+        if ((Object.prototype.hasOwnProperty.call(set, 'canvas.w') || Object.prototype.hasOwnProperty.call(set, 'canvas.h')) && !slide.canvas) {
+          slide.canvas = { ...next.canvas };
+        }
+        patchObject(slide as unknown as Record<string, unknown>, set, unset, (path) => allowedSlidePath(path));
         return;
       }
       const element = slide.elements.find((candidate) => candidate.id === edit.elementId);
@@ -350,7 +362,7 @@ function allowedDeckPath(path: string): boolean {
 }
 
 function allowedSlidePath(path: string): boolean {
-  return ['name', 'background.color', 'background.image', 'notes', 'layout', 'morphFromPrevious', 'morphDuration', 'skipped', 'timeline'].includes(path);
+  return ['name', 'canvas', 'canvas.w', 'canvas.h', 'background.color', 'background.image', 'notes', 'layout', 'morphFromPrevious', 'morphDuration', 'skipped', 'timeline'].includes(path);
 }
 
 function allowedElementPath(type: SlideElement['type'], path: string): boolean {

@@ -8,7 +8,7 @@ import { LAYOUT_LABELS_BY_ID } from './layoutPreview.js';
 import { LAYOUT_LABELS, applySlideLayout, type SlideLayout } from './slideLayouts.js';
 import { openComments } from './comments.js';
 import { openThreadCount } from '@shared/comments.js';
-import type { Deck, Slide } from '@shared/deck.js';
+import { slideCanvas, type Deck, type Slide } from '@shared/deck.js';
 import { changedSlideObjects, sameSlideDrawing, type EditorStore } from './store.js';
 import { showConfirmDialog } from './confirmDialog.js';
 
@@ -538,7 +538,8 @@ export class SlideRail {
 
     const stack = document.createElement('div');
     stack.className = 'rail-stack';
-    stack.style.setProperty('--rail-thumb-aspect', `${deck.canvas.w} / ${deck.canvas.h}`);
+    const stackCanvas = slideCanvas(deck, deck.slides[start]);
+    stack.style.setProperty('--rail-thumb-aspect', `${stackCanvas.w} / ${stackCanvas.h}`);
     stack.appendChild(this.thumbFor(deck, deck.slides[start]));
 
     const badge = document.createElement('span');
@@ -612,7 +613,17 @@ export class SlideRail {
     deck: ReturnType<EditorStore['get']>['deck'],
     slide: ReturnType<EditorStore['get']>['deck']['slides'][number],
   ): HTMLElement {
+    const sc = slideCanvas(deck, slide);
     let thumb = this.thumbCache.get(slide);
+    if (
+      thumb
+      && (Number(thumb.dataset.canvasWidth) !== sc.w || Number(thumb.dataset.canvasHeight) !== sc.h)
+    ) {
+      this.thumbCache.delete(slide);
+      this.thumbResizeObserver?.unobserve(thumb);
+      releasePreviewVideos(thumb);
+      thumb = undefined;
+    }
     if (thumb) {
       // Map insertion order is the LRU order.
       this.thumbCache.delete(slide);
@@ -626,9 +637,10 @@ export class SlideRail {
     if (!thumb) {
       thumb = document.createElement('div');
       thumb.className = 'rail-thumb';
-      thumb.dataset.canvasWidth = String(deck.canvas.w);
-      thumb.style.setProperty('--rail-thumb-aspect', `${deck.canvas.w} / ${deck.canvas.h}`);
-      thumb.appendChild(previewSurface(slide, deck.canvas));
+      thumb.dataset.canvasWidth = String(sc.w);
+      thumb.dataset.canvasHeight = String(sc.h);
+      thumb.style.setProperty('--rail-thumb-aspect', `${sc.w} / ${sc.h}`);
+      thumb.appendChild(previewSurface(slide, sc));
       this.scaleThumb(thumb);
       this.thumbResizeObserver?.observe(thumb);
       this.thumbCache.set(slide, thumb);
@@ -653,10 +665,12 @@ export class SlideRail {
 
   /** Geometry-only shell observed for promotion into a cached slide surface. */
   private thumbPlaceholder(deck: Deck, slide: Slide): HTMLElement {
+    const sc = slideCanvas(deck, slide);
     const placeholder = document.createElement('div');
     placeholder.className = 'rail-thumb rail-thumb-placeholder';
-    placeholder.dataset.canvasWidth = String(deck.canvas.w);
-    placeholder.style.setProperty('--rail-thumb-aspect', `${deck.canvas.w} / ${deck.canvas.h}`);
+    placeholder.dataset.canvasWidth = String(sc.w);
+    placeholder.dataset.canvasHeight = String(sc.h);
+    placeholder.style.setProperty('--rail-thumb-aspect', `${sc.w} / ${sc.h}`);
     this.pendingThumbs.set(placeholder, { deck, slide });
     this.thumbVisibilityObserver?.observe(placeholder);
     return placeholder;
@@ -731,7 +745,7 @@ export class SlideRail {
       thumb.appendChild(selections);
     }
 
-    const scale = this.thumbWidth(thumb) / deck.canvas.w;
+    const scale = this.thumbWidth(thumb) / slideCanvas(deck, slide).w;
     const byId = new Map(slide.elements.map((element) => [element.id, element]));
     const boxes: HTMLElement[] = [];
     for (const [peerIndex, peer] of peers.entries()) {

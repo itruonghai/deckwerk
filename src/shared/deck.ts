@@ -15,6 +15,16 @@ import { mediaFragmentTrim, withoutFragment } from './mediaFragment.js';
 
 const Id = z.string().min(1);
 
+export const CanvasSchema = z.object({
+  w: z.number().positive(),
+  h: z.number().positive(),
+});
+
+export type Canvas = z.infer<typeof CanvasSchema>;
+
+export const MIN_SLIDE_CANVAS = 64;
+export const MAX_SLIDE_CANVAS = 16384;
+
 const ThemeFontRoleSchema = z.object({
   family: z.string(),
   size: z.number().positive(),
@@ -587,6 +597,8 @@ export const TimelineEntrySchema = z.object({
 export const SlideSchema = z.object({
   id: Id,
   name: z.string().default(''),
+  /** Optional per-slide canvas size override; inherits `deck.canvas` when absent. */
+  canvas: CanvasSchema.optional(),
   background: SlideBackgroundSchema.default({ color: null, image: null }),
   notes: z.string().default(''),
   /** Geometry preset; themes may decorate it but never own its positions. */
@@ -627,9 +639,7 @@ export const CustomThemeSchema = z.object({
 export const DeckSchema = z.object({
   version: z.literal(1),
   title: z.string().default('Untitled'),
-  canvas: z
-    .object({ w: z.number().positive(), h: z.number().positive() })
-    .default({ w: 1920, h: 1080 }),
+  canvas: CanvasSchema.default({ w: 1920, h: 1080 }),
   /** Deck-relative path to the stylesheet the user hand-edits. */
   theme: z.string().default('theme.css'),
   /** Installed theme preset id (see shared/themes.ts); null when none. */
@@ -682,6 +692,19 @@ export type CustomTheme = z.infer<typeof CustomThemeSchema>;
 export type LayoutMaster = z.infer<typeof LayoutMasterSchema>;
 
 export const DECK_VERSION = 1 as const;
+
+/** Effective canvas dimensions for a slide, falling back to the deck canvas. */
+export function slideCanvas(
+  deck: Pick<Deck, 'canvas'>,
+  slide?: Pick<Slide, 'canvas'> | null,
+): Canvas {
+  return slide?.canvas ?? deck.canvas;
+}
+
+/** Whether two canvas sizes have identical width and height. */
+export function sameCanvas(left: Canvas, right: Canvas): boolean {
+  return left.w === right.w && left.h === right.h;
+}
 
 /**
  * Parse and normalise a deck, filling in every default. Throws with a readable,

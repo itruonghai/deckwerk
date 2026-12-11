@@ -78,7 +78,7 @@ import { authoringPageHtml, type TextOverflow } from '../shared/htmlMeasure.js';
 import { deckRevision } from '../main/agentRuntime.js';
 import { applyAgentTransaction, importGaps as importGapsOf, validateDeckIntegrity, type AgentOperation } from '../shared/agent.js';
 import { NativeEditRequestSchema, applyNativeEdits, nativeEditContract } from '../shared/nativeEdits.js';
-import { type Comment, type Deck, type Slide, type SlideElement } from '../shared/deck.js';
+import { slideCanvas, type Comment, type Deck, type Slide, type SlideElement } from '../shared/deck.js';
 import { commentsAt, commentsOperation, findComment, threadEdits, threadIdOf } from '../shared/comments.js';
 import { capAssetFileName, classifyMediaName, originalDownloadName } from '../shared/media.js';
 import { deckOutline } from '../shared/deckDigest.js';
@@ -3188,17 +3188,19 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       if ('error' in chosen) return respondJson(response, 404, { error: chosen.error });
       const wanted = new Set(chosen.slides.map((slide) => slide.id));
       const round2 = (value: number) => Math.round(value * 100) / 100;
-      const overflows = deck.slides.filter((slide) => wanted.has(slide.id)).flatMap((slide) =>
-        slide.elements.flatMap((element) => {
+      const overflows = deck.slides.filter((slide) => wanted.has(slide.id)).flatMap((slide) => {
+        const sc = slideCanvas(deck, slide);
+        return slide.elements.flatMap((element) => {
           const beyond: Record<string, number> = {};
           if (element.x < 0) beyond.left = round2(-element.x);
           if (element.y < 0) beyond.top = round2(-element.y);
-          if (element.x + element.w > deck.canvas.w) beyond.right = round2(element.x + element.w - deck.canvas.w);
-          if (element.y + element.h > deck.canvas.h) beyond.bottom = round2(element.y + element.h - deck.canvas.h);
+          if (element.x + element.w > sc.w) beyond.right = round2(element.x + element.w - sc.w);
+          if (element.y + element.h > sc.h) beyond.bottom = round2(element.y + element.h - sc.h);
           return Object.keys(beyond).length > 0
             ? [{ slideId: slide.id, elementId: element.id, type: element.type, beyond }]
             : [];
-        }));
+        });
+      });
       const importGaps = importGapsOf(deck);
       respondJson(response, 200, {
         valid: errors.length === 0, errors, overflows, importGaps, revision: deckRevision(deck),
@@ -4184,12 +4186,13 @@ export async function startCollabServer(options: CollabServerOptions): Promise<R
       const slide = room.session.deck.slides.find((candidate) => candidate.id === slideId);
       if (!slide) return respondJson(response, 404, { error: `no slide ${slideId}` });
       publishAgentPresence(room, slideId);
+      const sc = slideCanvas(room.session.deck, slide);
       const html = slidesToHtml([slide], room.session.deck.canvas, {
         typeCss: PLAYER_TYPE_CSS,
         base: `/decks/${encodeURIComponent(deckParam)}/`,
         theme: `/api/theme?deck=${encodeURIComponent(deckParam)}`,
       });
-      const png = await renderHtmlDraftPng(html, room.session.deck.canvas, 0, {
+      const png = await renderHtmlDraftPng(html, sc, 0, {
         base: pathToFileURL(`${room.session.dir}/`).href,
         stylesheets: [{
           href: `/api/theme?deck=${encodeURIComponent(deckParam)}`,
@@ -4844,8 +4847,9 @@ function isPrivateAddress(address: string): boolean {
 function inspectNativeSlide(deck: Deck, slide: Slide): Record<string, unknown> {
   const index = deck.slides.findIndex((candidate) => candidate.id === slide.id);
   const texts = slide.elements.filter((element): element is Extract<SlideElement, { type: 'text' }> => element.type === 'text');
+  const sc = slideCanvas(deck, slide);
   const inferredTitle = texts
-    .filter((element) => plainText(element.html).length > 0 && element.y < deck.canvas.h * 0.48)
+    .filter((element) => plainText(element.html).length > 0 && element.y < sc.h * 0.48)
     .sort((a, b) => titleScore(b) - titleScore(a))[0]?.id ?? null;
   const { elements: _elements, comments: _comments, ...properties } = structuredClone(slide);
   return {

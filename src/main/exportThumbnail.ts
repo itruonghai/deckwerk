@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Deck } from '@shared/deck.js';
+import { slideCanvas, type Deck } from '@shared/deck.js';
 import { removeTempDir, tempDir } from '../cli/scratch.js';
 import { renderSlidesToPng } from '../cli/renderSlides.js';
 import { getFfmpegPath, run } from './ffmpeg.js';
@@ -43,11 +43,12 @@ export async function writeExportThumbnail(
     const png = rendered.images[0]?.path;
     if (!png) return null;
     const target = join(bundleDir, 'thumbnail.jpg');
-    const scale = THUMBNAIL_WIDTH / Math.max(1, deck.canvas.w);
+    const firstCanvas = slideCanvas(deck, first);
+    const scale = THUMBNAIL_WIDTH / Math.max(1, firstCanvas.w);
     await run(getFfmpegPath(), [
       '-hide_banner', '-loglevel', 'error', '-y', '-i', png,
       '-frames:v', '1', '-update', '1',
-      '-vf', `scale=${THUMBNAIL_WIDTH}:${Math.max(2, Math.round(deck.canvas.h * scale / 2) * 2)}`,
+      '-vf', `scale=${THUMBNAIL_WIDTH}:${Math.max(2, Math.round(firstCanvas.h * scale / 2) * 2)}`,
       '-q:v', '4', '-f', 'image2', target,
     ]);
     await annotateExportJson(bundleDir, 'thumbnail.jpg');

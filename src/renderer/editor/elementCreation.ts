@@ -1,4 +1,4 @@
-import type { ShapeEl, TextEl } from '@shared/deck.js';
+import { slideCanvas, type ShapeEl, type TextEl } from '@shared/deck.js';
 import { makeId } from '@shared/geometry.js';
 import { DEFAULT_BRACE_DEPTH } from '@shared/brace.js';
 import { presetPath, type PolygonPreset } from '@shared/polygonShape.js';
@@ -16,9 +16,10 @@ function nextZ(store: EditorStore): number {
 /** Insert a text box and select it. Exported so creation has direct tests. */
 export function insertText(store: EditorStore): TextEl {
   const { deck } = store.get();
+  const canvas = slideCanvas(deck, store.slide);
   const created: TextEl = {
     type: 'text', id: makeId('text'),
-    x: Math.round(deck.canvas.w * 0.1), y: Math.round(deck.canvas.h * 0.4),
+    x: Math.round(canvas.w * 0.1), y: Math.round(canvas.h * 0.4),
     w: 400, h: 80, rot: 0, z: nextZ(store),
     opacity: 1, class: ['placeholder'], style: {}, html: 'New text', align: 'center', valign: 'top',
     // A box from the toolbar is usually a label — slides already come with a
@@ -34,17 +35,18 @@ export function insertText(store: EditorStore): TextEl {
 /** Insert a native content-height table and select it. */
 export function insertTable(store: EditorStore, requestedRows: number, requestedColumns: number): TextEl {
   const { deck } = store.get();
+  const canvas = slideCanvas(deck, store.slide);
   const rows = Math.max(1, Math.min(20, Math.round(requestedRows)));
   const columns = Math.max(1, Math.min(20, Math.round(requestedColumns)));
-  const w = Math.min(Math.max(480, columns * 240), Math.round(deck.canvas.w * 0.8));
+  const w = Math.min(Math.max(480, columns * 240), Math.round(canvas.w * 0.8));
   const naturalH = Math.max(72, rows * 72);
-  const h = Math.min(naturalH, Math.round(deck.canvas.h * 0.8));
+  const h = Math.min(naturalH, Math.round(canvas.h * 0.8));
   const cells = Array.from({ length: rows }, () =>
     `<tr>${Array.from({ length: columns }, () => '<td><br></td>').join('')}</tr>`).join('');
   const widths = Array.from({ length: columns }, () => 1);
   const created: TextEl = {
     type: 'text', id: makeId('table'),
-    x: Math.round((deck.canvas.w - w) / 2), y: Math.round((deck.canvas.h - h) / 2),
+    x: Math.round((canvas.w - w) / 2), y: Math.round((canvas.h - h) / 2),
     w, h, rot: 0, z: nextZ(store), opacity: 1,
     class: ['role-body', 'table-default'], style: {},
     html: applyTableColumnWidths(`<table><tbody>${cells}</tbody></table>`, widths),
@@ -63,6 +65,7 @@ export function insertTable(store: EditorStore, requestedRows: number, requested
 /** Insert a rectangle or ellipse and select it. Ellipses start as circles. */
 export function insertShape(store: EditorStore, kind: 'rect' | 'ellipse'): ShapeEl {
   const { deck } = store.get();
+  const canvas = slideCanvas(deck, store.slide);
   // Like Keynote, the ellipse tool drops a circle: a square box makes the
   // inscribed ellipse round, and Shift keeps it that way while resizing.
   const w = kind === 'ellipse' ? 320 : 400;
@@ -71,7 +74,7 @@ export function insertShape(store: EditorStore, kind: 'rect' | 'ellipse'): Shape
   const { fill } = newObjectColors(deck);
   const created: ShapeEl = {
     type: 'shape', id: makeId('shape'),
-    x: Math.round(deck.canvas.w * 0.4), y: Math.round(deck.canvas.h * 0.4),
+    x: Math.round(canvas.w * 0.4), y: Math.round(canvas.h * 0.4),
     w, h, rot: 0, z: nextZ(store), opacity: 1, class: [], style: {},
     shape: kind, fill, stroke: null, strokeWidth: 2, radius: 8,
     path: null, pathSize: null, arrowStart: false, arrowEnd: false,
@@ -89,12 +92,13 @@ export function insertShape(store: EditorStore, kind: 'rect' | 'ellipse'): Shape
  */
 export function insertPolygon(store: EditorStore, preset: PolygonPreset): ShapeEl {
   const { deck } = store.get();
+  const canvas = slideCanvas(deck, store.slide);
   const { fill } = newObjectColors(deck);
   const w = 400;
   const h = 240;
   const created: ShapeEl = {
     type: 'shape', id: makeId('shape'),
-    x: Math.round(deck.canvas.w * 0.4), y: Math.round(deck.canvas.h * 0.4),
+    x: Math.round(canvas.w * 0.4), y: Math.round(canvas.h * 0.4),
     w, h, rot: 0, z: nextZ(store), opacity: 1, class: [], style: {},
     shape: 'path', fill, stroke: null, strokeWidth: 2, radius: 0,
     path: presetPath(preset, w, h), pathSize: { w, h }, arrowStart: false, arrowEnd: false,
@@ -140,16 +144,17 @@ export function insertLine(
   curved = false,
 ): ShapeEl {
   const { deck } = store.get();
+  const canvas = slideCanvas(deck, store.slide);
   // Lines read as ink, so they take the theme's text colour rather than its accent.
   const { stroke } = newObjectColors(deck);
   const created: ShapeEl = {
     type: 'shape', id: makeId('shape'),
-    x: Math.round(deck.canvas.w * 0.35), y: Math.round(deck.canvas.h * 0.5),
+    x: Math.round(canvas.w * 0.35), y: Math.round(canvas.h * 0.5),
     w: 420, h: 2, rot: 0, z: nextZ(store), opacity: 1, class: [], style: {},
     shape: kind, fill: null, stroke, strokeWidth: 4, radius: 0,
     path: null, pathSize: null, arrowStart: false, arrowEnd: kind === 'arrow',
     control: curved
-      ? { x: Math.round(deck.canvas.w * 0.35) + 210, y: Math.round(deck.canvas.h * 0.5) - 140 }
+      ? { x: Math.round(canvas.w * 0.35) + 210, y: Math.round(canvas.h * 0.5) - 140 }
       : null,
     ...(kind === 'brace' ? { braceDepth: DEFAULT_BRACE_DEPTH } : {}),
   };

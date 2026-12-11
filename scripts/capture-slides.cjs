@@ -39,7 +39,16 @@ app.whenReady().then(async () => {
 
   const written = [];
   try {
+    let currentW = canvas.w;
+    let currentH = canvas.h;
     for (const slide of slides) {
+      const targetW = (slide.canvas && slide.canvas.w) || canvas.w;
+      const targetH = (slide.canvas && slide.canvas.h) || canvas.h;
+      if (targetW !== currentW || targetH !== currentH) {
+        win.setContentSize(targetW, targetH);
+        currentW = targetW;
+        currentH = targetH;
+      }
       await win.loadFile(join(bundleDir, 'index.html'), { hash: String(slide.number) });
       // Fonts and layout need a beat to settle; a screenshot taken before
       // them shows a half-painted slide.

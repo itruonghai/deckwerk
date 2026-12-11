@@ -1,5 +1,5 @@
 import type { Deck, Slide, SlideElement } from '@shared/deck.js';
-import { DeckSchema, NEW_MEDIA_FIT, SlideSchema, parseDeck } from '@shared/deck.js';
+import { DeckSchema, NEW_MEDIA_FIT, SlideSchema, parseDeck, slideCanvas } from '@shared/deck.js';
 import { renameRetiredFields } from '@shared/fieldAliases.js';
 import { cloneJson, jsonEqual } from '@shared/jsonData.js';
 import { applyAgentOperations, type AgentOperation } from '@shared/agent.js';
@@ -1528,14 +1528,15 @@ async function pasteFragment(
     store.commit((deck) => {
       const slide = deck.slides[store.get().slideIndex];
       if (!slide) return;
-      const w = Math.min(Math.max(360, table.columnWidths.length * 260), deck.canvas.w - 160);
+      const canvas = slideCanvas(deck, slide);
+      const w = Math.min(Math.max(360, table.columnWidths.length * 260), Math.max(120, canvas.w - 160));
       const naturalH = Math.max(72, table.rows * 72);
-      const h = Math.min(naturalH, deck.canvas.h - 160);
+      const h = Math.min(naturalH, Math.max(72, canvas.h - 160));
       slide.elements.push({
         id,
         type: 'text',
-        x: (deck.canvas.w - w) / 2,
-        y: (deck.canvas.h - h) / 2,
+        x: (canvas.w - w) / 2,
+        y: (canvas.h - h) / 2,
         w,
         h,
         rot: 0,
@@ -1696,19 +1697,20 @@ function insertClipboardMedia(
   store.commit((deck) => {
     const slide = deck.slides[store.get().slideIndex];
     if (!slide) return;
+    const canvas = slideCanvas(deck, slide);
     const naturalW = asset.width ?? 1600;
     const naturalH = asset.height ?? 900;
     const scale = Math.min(
       1,
-      (deck.canvas.w * 0.8) / naturalW,
-      (deck.canvas.h * 0.8) / naturalH,
+      (canvas.w * 0.8) / naturalW,
+      (canvas.h * 0.8) / naturalH,
     );
     const w = Math.round(naturalW * scale);
     const h = Math.round(naturalH * scale);
     const base = {
       id,
-      x: Math.round((deck.canvas.w - w) / 2),
-      y: Math.round((deck.canvas.h - h) / 2),
+      x: Math.round((canvas.w - w) / 2),
+      y: Math.round((canvas.h - h) / 2),
       w,
       h,
       rot: 0,

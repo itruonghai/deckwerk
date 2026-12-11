@@ -106,6 +106,8 @@ export interface MeasuredSlide {
   morphDuration?: number;
   /** `data-layout` on the section: one of the deck's fixed layouts. */
   layout?: string;
+  /** Optional per-slide canvas dimensions measured from the section. */
+  canvas?: { w: number; h: number };
   /** With `layout`: the section set its own background inline. */
   ownBackground?: boolean;
   /** `data-base` / `data-base-ids`: what the export recorded (`pageStampOf`). */
@@ -486,7 +488,7 @@ export function authoringListStyle(typeCss: string): string {
 export function authoringCss(canvas: { w: number; h: number }): string {
   return `
   html, body { margin: 0; padding: 0; }
-  body { width: ${canvas.w}px; }
+  body { min-width: ${canvas.w}px; width: fit-content; }
   section.slide, [data-slide-id] {
     position: relative;
     width: ${canvas.w}px;
@@ -1262,7 +1264,7 @@ function parseStateBase(value: string | undefined): StateBase | undefined {
   return match ? { notes: match[1], skipped: match[2] === '1', timeline: match[3] } : undefined;
 }
 
-const SLIDE_PROPS = ['name', 'background', 'layout', 'morphFromPrevious', 'morphDuration'] as const;
+const SLIDE_PROPS = ['name', 'canvas', 'background', 'layout', 'morphFromPrevious', 'morphDuration'] as const;
 
 export function slideBase(slide: Slide): SlideBase {
   const elements = new Map(slide.elements.map((element) => [element.id, {
@@ -1651,6 +1653,11 @@ function compileSlidesFromMeasured(deck: Deck, measured: MeasuredSlide[]): Slide
       usedIds: used,
       reservedIds: reserved,
     });
+    // Only keep per-slide canvas when it differs from the deck default so
+    // ordinary slides continue to inherit deck.canvas cleanly.
+    if (built.canvas && built.canvas.w === deck.canvas.w && built.canvas.h === deck.canvas.h) {
+      delete built.canvas;
+    }
     const layout = slide.layout;
     if (layout === undefined) return built;
     if (!FIXED_LAYOUTS.includes(layout as FixedLayout)) {
@@ -1717,6 +1724,7 @@ export function slideFromMeasured(
   const slide: Slide = {
     id: opts.slideId,
     name: measured.name,
+    ...(measured.canvas ? { canvas: { w: measured.canvas.w, h: measured.canvas.h } } : {}),
     notes: normalizeNotes(measured.notes),
     ...(measured.skipped !== undefined ? { skipped: measured.skipped } : {}),
     background: measured.background,
@@ -2223,7 +2231,12 @@ export function slideToHtml(slide: Slide, canvas: { w: number; h: number }): str
   // shorthand: the shorthand would need parsing back out, and a slide that has
   // a picture behind it is not one whose background can be summarised as a
   // colour. Sizing matches what the player does with the same two fields.
+  const effectiveCanvas = slide.canvas ?? canvas;
+  const customCanvas = slide.canvas !== undefined
+    && (slide.canvas.w !== canvas.w || slide.canvas.h !== canvas.h);
   const declarations = [
+    customCanvas ? `width:${effectiveCanvas.w}px` : '',
+    customCanvas ? `height:${effectiveCanvas.h}px` : '',
     slide.background.color ? `background-color:${slide.background.color}` : '',
     slide.background.image
       ? `background-image:url("${escape(slide.background.image)}")`
@@ -2232,7 +2245,7 @@ export function slideToHtml(slide: Slide, canvas: { w: number; h: number }): str
   ].filter(Boolean).join('; ');
   const background = declarations ? ` ${styleAttr(declarations)}` : '';
   return `<section class="slide" data-slide-id="${escape(slide.id)}"`
-    + ` data-canvas="${canvas.w}x${canvas.h}"`
+    + ` data-canvas="${effectiveCanvas.w}x${effectiveCanvas.h}"`
     + ` data-base="${stamp.slide}" data-base-ids="${escape(stamp.ids)}"`
     + (slide.name ? ` data-name="${escape(slide.name)}"` : '')
     + (slide.layout ? ` data-layout="${slide.layout}"` : '')

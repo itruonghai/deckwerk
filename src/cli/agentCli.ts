@@ -17,7 +17,7 @@ import { deckOutline, deckStyleDigest } from '@shared/deckDigest.js';
 import { slidesToHtml } from '@shared/htmlSlides.js';
 import { capabilities } from '@shared/capabilities.js';
 import { PLAYER_TYPE_CSS } from '@shared/playerTypeCss.js';
-import { CustomThemeSchema, parseDeck, type Comment, type Deck, type Slide, type SlideElement } from '@shared/deck.js';
+import { CustomThemeSchema, parseDeck, slideCanvas, type Comment, type Deck, type Slide, type SlideElement } from '@shared/deck.js';
 import { commentsOperation, findComment, threadEdits } from '@shared/comments.js';
 import { diffDecks } from '@shared/deckDiff.js';
 import { renameRetiredFields } from '@shared/fieldAliases.js';
@@ -767,19 +767,22 @@ async function validateCommand(argv: string[], io: CliIo): Promise<number> {
   let overflows: Array<{ slideId: string; elementId: string; type: string; beyond: Record<string, number> }> = [];
   try {
     const deck = await loadDeck(deckDir);
-    overflows = deck.slides.flatMap((slide) => slide.elements.flatMap((element) => {
-      // The box it covers as drawn: a vertical axis label (rot -90) is
-      // checked as the tall, narrow thing on screen, not its wide stored box.
-      const box = rotatedBounds(element, element.rot);
-      const beyond: Record<string, number> = {};
-      if (round2(box.x) < 0) beyond.left = round2(-box.x);
-      if (round2(box.y) < 0) beyond.top = round2(-box.y);
-      if (round2(box.x + box.w) > deck.canvas.w) beyond.right = round2(box.x + box.w - deck.canvas.w);
-      if (round2(box.y + box.h) > deck.canvas.h) beyond.bottom = round2(box.y + box.h - deck.canvas.h);
-      return Object.keys(beyond).length > 0
-        ? [{ slideId: slide.id, elementId: element.id, type: element.type, beyond }]
-        : [];
-    }));
+    overflows = deck.slides.flatMap((slide) => {
+      const sc = slideCanvas(deck, slide);
+      return slide.elements.flatMap((element) => {
+        // The box it covers as drawn: a vertical axis label (rot -90) is
+        // checked as the tall, narrow thing on screen, not its wide stored box.
+        const box = rotatedBounds(element, element.rot);
+        const beyond: Record<string, number> = {};
+        if (round2(box.x) < 0) beyond.left = round2(-box.x);
+        if (round2(box.y) < 0) beyond.top = round2(-box.y);
+        if (round2(box.x + box.w) > sc.w) beyond.right = round2(box.x + box.w - sc.w);
+        if (round2(box.y + box.h) > sc.h) beyond.bottom = round2(box.y + box.h - sc.h);
+        return Object.keys(beyond).length > 0
+          ? [{ slideId: slide.id, elementId: element.id, type: element.type, beyond }]
+          : [];
+      });
+    });
   } catch {
     // The parse failure is already represented in `errors`.
   }

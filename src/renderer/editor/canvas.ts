@@ -1,6 +1,6 @@
 import { openContextMenu } from './contextMenuPlacement.js';
 import type { Deck, ShapeEl, Slide, SlideElement, TextEl } from '@shared/deck.js';
-import { NEW_MEDIA_FIT } from '@shared/deck.js';
+import { NEW_MEDIA_FIT, slideCanvas } from '@shared/deck.js';
 import { lineSpacingValue } from '@shared/lineHeight.js';
 import { canHoldText, shapeToTextBox } from '@shared/shapeText.js';
 import { flipped, moveCorner, polygonPoints } from '@shared/polygonShape.js';
@@ -2022,10 +2022,11 @@ export class EditorCanvas {
 
   private rescale(): void {
     const { deck } = this.store.get();
+    const canvas = slideCanvas(deck, this.store.slide);
     const r = this.viewportRect();
     if (r.width === 0 || r.height === 0) return;
     // Leave a margin so handles on the outer edge stay grabbable.
-    const fitted = fitScale(deck.canvas, { w: r.width - 64, h: r.height - 64 });
+    const fitted = fitScale(canvas, { w: r.width - 64, h: r.height - 64 });
     const scale = fitted * this.zoom;
     this.scale = scale;
 
@@ -2036,18 +2037,18 @@ export class EditorCanvas {
       if (node.style.getPropertyValue(property) !== value) node.style.setProperty(property, value);
     };
     for (const layer of [this.slideLayer, this.overlay]) {
-      setStyle(layer, 'width', `${deck.canvas.w}px`);
-      setStyle(layer, 'height', `${deck.canvas.h}px`);
+      setStyle(layer, 'width', `${canvas.w}px`);
+      setStyle(layer, 'height', `${canvas.h}px`);
     }
-    setStyle(this.stage, 'width', `${deck.canvas.w}px`);
-    setStyle(this.stage, 'height', `${deck.canvas.h}px`);
+    setStyle(this.stage, 'width', `${canvas.w}px`);
+    setStyle(this.stage, 'height', `${canvas.h}px`);
     setStyle(this.stage, 'transform', `scale(${scale})`);
     setStyle(this.stage, '--editor-inv-scale', String(1 / scale));
     setStyle(this.stage, 'transform-origin', 'top left');
     // The viewport starts below and right of the rulers, when they are shown.
     this.stageOrigin = {
-      left: this.rulerInset + (r.width - deck.canvas.w * scale) / 2 + this.pan.x,
-      top: this.rulerInset + (r.height - deck.canvas.h * scale) / 2 + this.pan.y,
+      left: this.rulerInset + (r.width - canvas.w * scale) / 2 + this.pan.x,
+      top: this.rulerInset + (r.height - canvas.h * scale) / 2 + this.pan.y,
     };
     setStyle(this.stage, 'left', `${this.stageOrigin.left}px`);
     setStyle(this.stage, 'top', `${this.stageOrigin.top}px`);
@@ -2151,7 +2152,7 @@ export class EditorCanvas {
     if (!this.playback) return;
     const { shield, frame } = this.playback;
     const host = this.host.getBoundingClientRect();
-    const { canvas } = this.store.get().deck;
+    const canvas = slideCanvas(this.store.get().deck, this.store.slide);
     shield.style.left = `${host.left}px`;
     shield.style.top = `${host.top}px`;
     shield.style.width = `${host.width}px`;
@@ -2279,19 +2280,20 @@ export class EditorCanvas {
       return;
     }
 
+    const canvas = slideCanvas(deck, this.store.slide);
     const point = anchor ?? { x: r.width / 2, y: r.height / 2 };
-    const oldLeft = (r.width - deck.canvas.w * this.scale) / 2 + this.pan.x;
-    const oldTop = (r.height - deck.canvas.h * this.scale) / 2 + this.pan.y;
+    const oldLeft = (r.width - canvas.w * this.scale) / 2 + this.pan.x;
+    const oldTop = (r.height - canvas.h * this.scale) / 2 + this.pan.y;
     const canvasPoint = {
       x: (point.x - oldLeft) / this.scale,
       y: (point.y - oldTop) / this.scale,
     };
 
     this.zoom = bounded;
-    const fitted = fitScale(deck.canvas, { w: r.width - 64, h: r.height - 64 });
+    const fitted = fitScale(canvas, { w: r.width - 64, h: r.height - 64 });
     const nextScale = fitted * this.zoom;
-    const centredLeft = (r.width - deck.canvas.w * nextScale) / 2;
-    const centredTop = (r.height - deck.canvas.h * nextScale) / 2;
+    const centredLeft = (r.width - canvas.w * nextScale) / 2;
+    const centredTop = (r.height - canvas.h * nextScale) / 2;
     this.pan = {
       x: point.x - canvasPoint.x * nextScale - centredLeft,
       y: point.y - canvasPoint.y * nextScale - centredTop,
@@ -2434,8 +2436,9 @@ export class EditorCanvas {
     layer.className = className;
     layer.style.pointerEvents = 'none';
     const { deck } = this.store.get();
-    layer.style.width = `${deck.canvas.w}px`;
-    layer.style.height = `${deck.canvas.h}px`;
+    const canvas = slideCanvas(deck, this.store.slide);
+    layer.style.width = `${canvas.w}px`;
+    layer.style.height = `${canvas.h}px`;
     layer.style.position = 'absolute';
     layer.style.left = '0';
     layer.style.top = '0';
@@ -2537,10 +2540,11 @@ export class EditorCanvas {
       const onThisSlide = focus !== null && focus.slideId === slide?.id;
       const slideOpen = shown && slide ? openThreadCount(slide.comments) : 0;
       if (slide && (slideOpen > 0 || (onThisSlide && !focus.elementId))) {
+        const canvas = slideCanvas(deck, slide);
         const frame = document.createElement('div');
         frame.className = `comment-mark comment-slide-mark${onThisSlide && !focus.elementId ? ' hot' : ''}`;
-        frame.style.width = `${deck.canvas.w}px`;
-        frame.style.height = `${deck.canvas.h}px`;
+        frame.style.width = `${canvas.w}px`;
+        frame.style.height = `${canvas.h}px`;
         frame.style.setProperty('--inv', String(1 / this.scale));
         if (slideOpen > 0) frame.dataset.count = String(slideOpen);
         frag.appendChild(frame);
@@ -2758,8 +2762,9 @@ export class EditorCanvas {
     // or edited. The same chip stays in the overlay, never detached, while it
     // would draw the same: a pointer-up redraws the overlay, and a button
     // taken out of the document between its press and release gets no click.
+    const canvas = slideCanvas(deck, this.store.slide);
     const chip = this.drag.kind === 'none' && !this.editingId && !this.maskingId
-      ? compareChip(this.store, elements, selection, deck.canvas, this.scale)
+      ? compareChip(this.store, elements, selection, canvas, this.scale)
       : null;
     const drawn = this.compareChipNode;
     const keptChip = chip && drawn?.parentNode === this.overlay && drawn.dataset.key === chip.dataset.key
@@ -2773,10 +2778,10 @@ export class EditorCanvas {
       line.className = `guide guide-${g.axis}`;
       if (g.axis === 'x') {
         line.style.left = `${g.at}px`;
-        line.style.height = `${deck.canvas.h}px`;
+        line.style.height = `${canvas.h}px`;
       } else {
         line.style.top = `${g.at}px`;
-        line.style.width = `${deck.canvas.w}px`;
+        line.style.width = `${canvas.w}px`;
       }
       line.style.setProperty('--inv', String(1 / this.scale));
       frag.appendChild(line);
@@ -2821,9 +2826,9 @@ export class EditorCanvas {
       }
     }
 
-    if (this.pen) frag.appendChild(penOverlay(this.pen, this.scale, deck.canvas));
+    if (this.pen) frag.appendChild(penOverlay(this.pen, this.scale, canvas));
     if (this.pencil?.stroke) {
-      frag.appendChild(pencilOverlay(this.pencil.stroke, newObjectColors(deck).stroke, deck.canvas));
+      frag.appendChild(pencilOverlay(this.pencil.stroke, newObjectColors(deck).stroke, canvas));
     }
     if (this.pathEdit) {
       const edited = elements.find((el) => el.id === this.pathEdit!.elementId);
@@ -3354,7 +3359,7 @@ export class EditorCanvas {
         const snapped = commandModifier(ev)
           // The gesture modifier suspends snapping for fine placement.
           ? { rect: moved, guides: [], spacing: [], sizes: [] }
-          : snapMove(moved, deck.canvas, others, threshold);
+          : snapMove(moved, slideCanvas(deck, slide), others, threshold);
         this.guides = snapped.guides;
         this.spacing = snapped.spacing;
         this.sizeMatches = snapped.sizes;
@@ -3532,8 +3537,8 @@ export class EditorCanvas {
         const snapped = ev.altKey || radians
           ? { rect, guides: [] }
           : constrained
-            ? snapAspectResize(rect, pointerRect, o, edges, deck.canvas, others, threshold)
-            : snapResize(rect, edges, deck.canvas, others, threshold);
+            ? snapAspectResize(rect, pointerRect, o, edges, slideCanvas(deck, slide), others, threshold)
+            : snapResize(rect, edges, slideCanvas(deck, slide), others, threshold);
         this.guides = snapped.guides;
 
         let r = { ...snapped.rect };
@@ -3664,7 +3669,7 @@ export class EditorCanvas {
           const others = slide.elements
             .filter((e) => !drag.origins.has(e.id))
             .map((e) => rotatedBounds(e));
-          const snapped = snapPoint(point, deck.canvas, others, threshold, {
+          const snapped = snapPoint(point, slideCanvas(deck, slide), others, threshold, {
             x: [anchor.x],
             y: [anchor.y],
           });
@@ -4285,7 +4290,7 @@ export class EditorCanvas {
       knobs,
       elementId,
       scale: this.scale,
-      canvas: deck.canvas,
+      canvas: slideCanvas(deck, this.store.slide),
     });
   }
 
@@ -8410,7 +8415,7 @@ export class EditorCanvas {
           w: probes[i].width ?? (file.name.toLowerCase().endsWith('.pdf') ? 1400 : 1600),
           h: probes[i].height ?? (file.name.toLowerCase().endsWith('.pdf') ? 1000 : 900),
         };
-        const maxW = deck.canvas.w * 0.6;
+        const maxW = slideCanvas(deck, this.store.slide).w * 0.6;
         const scale = Math.min(1, maxW / natural.w);
         const id = makeId(kind);
         created.push(id);
@@ -8516,7 +8521,7 @@ export class EditorCanvas {
     const { deck } = this.store.get();
     const naturalW = probe.width ?? 1600;
     const naturalH = probe.height ?? 900;
-    const scale = Math.min(1, (deck.canvas.w * 0.6) / naturalW);
+    const scale = Math.min(1, (slideCanvas(deck, this.store.slide).w * 0.6) / naturalW);
     const w = Math.round(naturalW * scale);
     const h = Math.round(naturalH * scale);
 
@@ -8610,7 +8615,7 @@ export class EditorCanvas {
           // If the box is untouched and the real dimensions differ from the
           // local guess (a PDF, or an undecodable codec), refit it in place.
           if (el.w === w && el.h === h && asset.width && asset.height) {
-            const maxW = d.canvas.w * 0.6;
+            const maxW = slideCanvas(d, slide).w * 0.6;
             const scale = Math.min(1, maxW / asset.width);
             const fitW = Math.round(asset.width * scale);
             const fitH = Math.round(asset.height * scale);

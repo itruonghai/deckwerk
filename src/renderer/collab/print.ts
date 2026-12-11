@@ -1,7 +1,7 @@
 import '../player/player.css';
 import '../print/print.css';
 import './print.css';
-import type { Deck } from '@shared/deck.js';
+import { slideCanvas, type Deck } from '@shared/deck.js';
 import type { PdfBuildMode } from '@shared/ipc.js';
 import { buildPrintPages, printPageRule } from '../print/pages.js';
 import { waitForPdfDocument } from '../print/readiness.js';
@@ -42,7 +42,11 @@ const assetUrl = withLinkedMedia((src: string): string =>
 /** Fit the native-pixel pages into the window; print media ignores `zoom`. */
 function fitPreview(deck: Deck): void {
   const available = window.innerWidth - 48;
-  const scale = available > 0 ? Math.min(1, available / deck.canvas.w) : 1;
+  const shown = deck.slides.filter((slide) => (!slide.skipped || includeHidden) && (!slideFilter || slide.id === slideFilter));
+  const maxWidth = shown.length > 0
+    ? Math.max(...shown.map((slide) => slideCanvas(deck, slide).w))
+    : deck.canvas.w;
+  const scale = available > 0 ? Math.min(1, available / maxWidth) : 1;
   document.documentElement.style.setProperty('--preview-zoom', String(scale));
 }
 
@@ -93,7 +97,7 @@ void (async () => {
   document.head.appendChild(theme);
 
   const pageRule = document.createElement('style');
-  pageRule.textContent = printPageRule(deck);
+  pageRule.textContent = printPageRule(deck, { slideFilter, includeHidden });
   document.head.appendChild(pageRule);
 
   fitPreview(deck);

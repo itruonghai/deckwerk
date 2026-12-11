@@ -1,4 +1,4 @@
-import type { Deck, Slide, SlideElement } from '@shared/deck.js';
+import { slideCanvas, type Deck, type Slide, type SlideElement } from '@shared/deck.js';
 import { releasePreviewVideos } from '../player/previewPoster.js';
 import { renderSlide } from '../player/render.js';
 import { arrangeSelectionAt, paintOrder } from './arrange.js';
@@ -131,8 +131,9 @@ export class ObjectList {
 
   private build(deck: Deck, slide: Slide | undefined, elements: readonly SlideElement[]): void {
     this.drawn = elements;
+    const canvas = slideCanvas(deck, slide);
     const context = slide
-      ? `${slide.id}|${slide.layout ?? ''}|${JSON.stringify(slide.background)}|${deck.canvas.w}x${deck.canvas.h}`
+      ? `${slide.id}|${slide.layout ?? ''}|${JSON.stringify(slide.background)}|${canvas.w}x${canvas.h}`
       : '';
     if (context !== this.drawnContext) {
       this.drawnContext = context;
@@ -325,8 +326,9 @@ function elementThumb(deck: Deck, slide: Slide, element: SlideElement): HTMLElem
   const frame = document.createElement('span');
   frame.className = 'object-list-thumb';
   frame.setAttribute('aria-hidden', 'true');
+  const canvas = slideCanvas(deck, slide);
   const crop = thumbCrop(element);
-  const surface = previewSurface({ ...slide, elements: [element], timeline: [] }, deck.canvas);
+  const surface = previewSurface({ ...slide, elements: [element], timeline: [] }, canvas);
   surface.style.width = `${crop.w}px`;
   surface.style.height = `${crop.h}px`;
   surface.style.transform = `scale(${THUMB_W / crop.w})`;
@@ -337,8 +339,8 @@ function elementThumb(deck: Deck, slide: Slide, element: SlideElement): HTMLElem
     root.style.inset = 'auto';
     root.style.left = `${-crop.x}px`;
     root.style.top = `${-crop.y}px`;
-    root.style.width = `${deck.canvas.w}px`;
-    root.style.height = `${deck.canvas.h}px`;
+    root.style.width = `${canvas.w}px`;
+    root.style.height = `${canvas.h}px`;
     root.style.overflow = 'visible';
     root.style.background = 'none';
     // The ground fills the whole window, past the canvas edge too.

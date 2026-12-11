@@ -1,4 +1,4 @@
-import type { Deck, Slide, SlideElement, TimelineEntry } from '@shared/deck.js';
+import { sameCanvas, slideCanvas, type Deck, type Slide, type SlideElement, type TimelineEntry } from '@shared/deck.js';
 import {
   type Cursor,
   type SlideState,
@@ -510,7 +510,8 @@ export class Player {
     // between two slides that were never authored as a pair, which reads as
     // objects flying around at random.
     const morph = opts.morph !== false && slides.indexOf(slide) === previousSlideIndex + 1
-      && previousSlide !== undefined && morphEnabled;
+      && previousSlide !== undefined && morphEnabled
+      && sameCanvas(slideCanvas(this.deck, previousSlide), slideCanvas(this.deck, slide));
     const steps = stepCount(slide);
     this.cursor = {
       slide: slides.indexOf(slide),
@@ -2132,7 +2133,7 @@ export class Player {
   private rescale(): void {
     const r = this.container.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) return;
-    applyStageScale(this.stage, this.deck, { w: r.width, h: r.height });
+    applyStageScale(this.stage, this.deck, { w: r.width, h: r.height }, this.deck.slides[this.cursor.slide]);
   }
 }
 

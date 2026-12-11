@@ -5,7 +5,7 @@ import { copyFile, mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Deck } from '@shared/deck.js';
+import { slideCanvas, type Deck } from '@shared/deck.js';
 import { exportDeck } from '../main/exportDeck.js';
 import { writeFileNamed } from '../main/writeFailure.js';
 import { removeTempDir, tempDir, trackHelper } from './scratch.js';
@@ -94,10 +94,14 @@ async function captureSlides(request: RenderRequest, bundleDir: string): Promise
   // export handed in here is the folder the author is about to publish.
   await mkdir(request.outDir, { recursive: true });
   const jobPath = join(request.outDir, 'capture-job.json');
+  const byId = new Map(request.deck.slides.map((slide) => [slide.id, slide]));
   await writeFileNamed(jobPath, JSON.stringify({
     bundleDir,
     outDir: request.outDir,
-    slides: request.slides,
+    slides: request.slides.map((entry) => ({
+      ...entry,
+      canvas: slideCanvas(request.deck, byId.get(entry.id)),
+    })),
     canvas: request.deck.canvas,
     annotate: request.annotate,
     built: request.built,

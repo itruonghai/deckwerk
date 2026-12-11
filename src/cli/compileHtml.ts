@@ -281,20 +281,27 @@ async function renderHtmlDraftPngInCurrentElectron(
     if (count === 0) throw new Error('No slides found in HTML draft');
 
     const capture = async (index: number) => {
-      await win.webContents.executeJavaScript(`(() => {
+      const size = await win.webContents.executeJavaScript(`(() => {
         const slides = [...document.querySelectorAll('section.slide, .slide')];
         slides.forEach((slide, i) => { slide.style.display = i === ${index} ? '' : 'none'; });
+        const active = slides[${index}];
+        const w = Math.max(1, Math.round(active?.offsetWidth || ${canvas.w}));
+        const h = Math.max(1, Math.round(active?.offsetHeight || ${canvas.h}));
         document.documentElement.style.margin = '0';
-        document.documentElement.style.width = '${canvas.w}px';
-        document.documentElement.style.height = '${canvas.h}px';
+        document.documentElement.style.width = w + 'px';
+        document.documentElement.style.height = h + 'px';
         document.documentElement.style.overflow = 'hidden';
         document.body.style.margin = '0';
-        document.body.style.width = '${canvas.w}px';
-        document.body.style.height = '${canvas.h}px';
+        document.body.style.width = w + 'px';
+        document.body.style.height = h + 'px';
         document.body.style.overflow = 'hidden';
-        return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
-      })()`);
-      return win.webContents.capturePage({ x: 0, y: 0, width: canvas.w, height: canvas.h });
+        return { w, h };
+      })()`) as { w: number; h: number };
+      win.setContentSize(size.w, size.h);
+      await win.webContents.executeJavaScript(
+        'new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))',
+      );
+      return win.webContents.capturePage({ x: 0, y: 0, width: size.w, height: size.h });
     };
 
     if (slideIndex !== null) {

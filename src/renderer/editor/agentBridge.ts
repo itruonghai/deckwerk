@@ -10,7 +10,7 @@ import {
   type ComputedElementScene,
   type ComputedSlideScene,
 } from '@shared/agent.js';
-import type { Deck, Slide, SlideElement } from '@shared/deck.js';
+import { slideCanvas, type Deck, type Slide, type SlideElement } from '@shared/deck.js';
 import type { PageStamp } from '@shared/htmlSlides.js';
 import { fitAutoText, renderSlide } from '../player/render.js';
 import { sameSlideDrawing, type EditorStore } from './store.js';
@@ -280,7 +280,7 @@ export async function buildComputedScenes(
       name: slide.name,
       active: index === activeSlideIndex,
       selected: selectedSlideIds.has(slide.id),
-      canvas: deck.canvas,
+      canvas: slideCanvas(deck, slide),
       background: slide.background,
       layout: slide.layout ?? 'freeform',
       morphFromPrevious: slide.morphFromPrevious ?? false,
@@ -332,15 +332,16 @@ async function buildInlineDom(
 }
 
 function mountSlide(deck: Deck, slide: Slide, resolveSrc: (src: string) => string) {
+  const canvas = slideCanvas(deck, slide);
   const host = document.createElement('div');
   host.className = 'agent-measure-host';
   Object.assign(host.style, {
-    position: 'fixed', left: '-100000px', top: '0', width: `${deck.canvas.w}px`,
-    height: `${deck.canvas.h}px`, visibility: 'hidden', pointerEvents: 'none',
+    position: 'fixed', left: '-100000px', top: '0', width: `${canvas.w}px`,
+    height: `${canvas.h}px`, visibility: 'hidden', pointerEvents: 'none',
   });
   const root = renderSlide(slide, { resolveSrc, mediaPreload: 'metadata' });
-  root.style.width = `${deck.canvas.w}px`;
-  root.style.height = `${deck.canvas.h}px`;
+  root.style.width = `${canvas.w}px`;
+  root.style.height = `${canvas.h}px`;
   host.appendChild(root);
   document.body.appendChild(host);
   return { host, root };

@@ -1,4 +1,4 @@
-import type { Deck, Slide, SlideElement } from './deck.js';
+import { slideCanvas, type Deck, type Slide, type SlideElement } from './deck.js';
 import { isPendingSrc } from './media.js';
 
 /**
@@ -343,6 +343,8 @@ export interface ReuseOptions {
   id: string;
   /** Canvas point the new element is centred on. */
   center: { x: number; y: number };
+  /** Target slide, when placing onto a slide with a custom canvas size. */
+  slide?: Slide | null;
   /** The file's own pixel size, when known. */
   natural?: { w: number; h: number } | null;
   /** Largest share of the canvas the new element may take. */
@@ -368,7 +370,7 @@ export interface ReuseOptions {
 export function reuseElement(item: MediaItem, deck: Deck, options: ReuseOptions): SlideElement {
   const elements = sameSourceElements(deck, item.src);
   const sample = item.sample;
-  const { canvas } = deck;
+  const canvas = slideCanvas(deck, options.slide);
   const share = options.maxShare ?? 0.6;
   let w: number;
   let h: number;
@@ -455,7 +457,8 @@ function naturalGuess(sample: SlideElement | null): { w: number; h: number } | n
 
 /** Where "Add to slide" puts a new copy: the centre, stepped off any copy already there. */
 export function reuseCenter(slide: Slide, deck: Deck, src: string): { x: number; y: number } {
-  const center = { x: deck.canvas.w / 2, y: deck.canvas.h / 2 };
+  const canvas = slideCanvas(deck, slide);
+  const center = { x: canvas.w / 2, y: canvas.h / 2 };
   const occupied = (point: { x: number; y: number }) => slide.elements.some((el) =>
     'src' in el && el.src === src && Math.abs(el.x + el.w / 2 - point.x) < 2 && Math.abs(el.y + el.h / 2 - point.y) < 2);
   for (let step = 0; step < 12 && occupied(center); step++) {

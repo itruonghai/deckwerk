@@ -1,5 +1,5 @@
 import './mediaPanel.css';
-import type { Deck, SlideElement } from '@shared/deck.js';
+import { slideCanvas, type Deck, type SlideElement } from '@shared/deck.js';
 import { makeId } from '@shared/geometry.js';
 import type { MediaInfo } from '@shared/ipc.js';
 import { isPendingSrc } from '@shared/media.js';
@@ -539,7 +539,7 @@ export class MediaPanel {
     const slideIndex = deck.slides.findIndex((slide) => slide.id === slideId);
     if (slideIndex < 0) return null;
     const id = makeId(item.kind);
-    const element = reuseElement(item, deck, { id, center, natural });
+    const element = reuseElement(item, deck, { id, center, slide: deck.slides[slideIndex], natural });
     this.store.commit((draft) => {
       const slide = draft.slides[slideIndex];
       element.z = slide.elements.reduce((max, el) => Math.max(max, el.z), 0) + 1;
@@ -794,7 +794,7 @@ export function installMediaDrop(canvasHost: HTMLElement, store: EditorStore, pa
     const stage = canvasHost.querySelector<HTMLElement>('.stage');
     if (!slide || !stage) return;
     const rect = stage.getBoundingClientRect();
-    const scale = rect.width / deck.canvas.w || 1;
+    const scale = rect.width / slideCanvas(deck, slide).w || 1;
     void panel.insert(src, slide.id, {
       x: (event.clientX - rect.left) / scale,
       y: (event.clientY - rect.top) / scale,

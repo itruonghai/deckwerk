@@ -1,4 +1,4 @@
-import type { Deck, Slide } from '@shared/deck.js';
+import { slideCanvas, type Deck, type Slide } from '@shared/deck.js';
 import { releasePreviewVideos } from '../player/previewPoster.js';
 import type { EditorCanvas } from './canvas.js';
 import { previewSurface } from './slideRail.js';
@@ -119,12 +119,13 @@ export class LightTable {
     const { deck, slideIndex } = this.store.get();
     this.drawnDeck = deck;
     releasePreviewVideos(this.grid);
-    const scale = CARD_W / deck.canvas.w;
-    const cards = deck.slides.map((slide, index) => this.card(deck, slide, index, index === slideIndex, scale));
+    const cards = deck.slides.map((slide, index) => this.card(deck, slide, index, index === slideIndex));
     this.grid.replaceChildren(...cards);
   }
 
-  private card(deck: Deck, slide: Slide, index: number, active: boolean, scale: number): HTMLElement {
+  private card(deck: Deck, slide: Slide, index: number, active: boolean): HTMLElement {
+    const canvas = slideCanvas(deck, slide);
+    const scale = CARD_W / canvas.w;
     const card = document.createElement('button');
     card.type = 'button';
     card.className = 'light-table-card';
@@ -134,8 +135,8 @@ export class LightTable {
     const frame = document.createElement('span');
     frame.className = 'light-table-thumb';
     frame.style.width = `${CARD_W}px`;
-    frame.style.height = `${Math.round(deck.canvas.h * scale)}px`;
-    const surface = previewSurface(slide, deck.canvas);
+    frame.style.height = `${Math.round(canvas.h * scale)}px`;
+    const surface = previewSurface(slide, canvas);
     surface.style.transform = `scale(${scale})`;
     surface.style.transformOrigin = '0 0';
     frame.appendChild(surface);

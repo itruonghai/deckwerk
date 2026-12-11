@@ -1,4 +1,4 @@
-import type { CodeEl, SlideElement } from '@shared/deck.js';
+import { slideCanvas, type CodeEl, type SlideElement } from '@shared/deck.js';
 import {
   CODE_LANGUAGES,
   CODE_SCHEMES,
@@ -103,17 +103,18 @@ const STARTER_CODE = 'def stress(F, mu, lam):\n    J = det(F)\n    return mu * (
 /** Insert a code block in the middle of the slide and select it. */
 export function insertCode(store: EditorStore): CodeEl {
   const { deck } = store.get();
+  const canvas = slideCanvas(deck, store.slide);
   const z = (store.slide?.elements.reduce((max, el) => Math.max(max, el.z), 0) ?? 0) + 1;
-  const w = Math.round(deck.canvas.w * 0.6);
+  const w = Math.round(canvas.w * 0.6);
   const created: CodeEl = {
     type: 'code', id: makeId('code'),
-    x: Math.round((deck.canvas.w - w) / 2), y: 0, w, h: 1, rot: 0, z,
+    x: Math.round((canvas.w - w) / 2), y: 0, w, h: 1, rot: 0, z,
     opacity: 1, class: [], style: { 'border-radius': '12px' },
     code: STARTER_CODE, language: 'python', scheme: 'github-dark',
     fontSize: DEFAULT_CODE_FONT_SIZE, lineNumbers: false,
   };
   fitHeight(created);
-  created.y = Math.round((deck.canvas.h - created.h) / 2);
+  created.y = Math.round((canvas.h - created.h) / 2);
   store.commit((d) => d.slides[store.get().slideIndex].elements.push(created), { label: 'Insert code' });
   store.select([created.id]);
   return created;

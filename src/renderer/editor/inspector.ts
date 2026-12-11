@@ -1,6 +1,7 @@
 import { codeTypeSection } from './codeInspector.js';
 import {
-  STROKE_DASHES, STROKE_STYLES, type Deck, type MediaEffect, type ShapeEl, type Slide, type SlideElement, type StrokeDash,
+  MAX_SLIDE_CANVAS, MIN_SLIDE_CANVAS, STROKE_DASHES, STROKE_STYLES, sameCanvas, slideCanvas,
+  type Canvas, type Deck, type MediaEffect, type ShapeEl, type Slide, type SlideElement, type StrokeDash,
   type StrokeStyle,
 } from '@shared/deck.js';
 import { braceDepthOf } from '@shared/brace.js';
@@ -22,10 +23,11 @@ import {
   setListMarkerColor,
   type ListMarkerColorState,
 } from '@shared/paragraphs.js';
-import type {
-  TableBorderPreset,
-  TableBorderSettings,
-  TableSelection,
+import {
+  rotatedBounds,
+  type TableBorderPreset,
+  type TableBorderSettings,
+  type TableSelection,
 } from './canvas.js';
 import { type AlignMode, alignElements } from './align.js';
 import { sameDeckDrawing, type EditorStore } from './store.js';
@@ -538,7 +540,9 @@ export class Inspector {
     if (slideSelection.size > 1 && selected.length === 0) {
       this.host.appendChild(sectionTitle('slides'));
       this.host.appendChild(hint(`${slideSelection.size} slides selected`));
-      this.host.appendChild(this.slideLayoutSection(this.store.selectedSlides()));
+      const slides = this.store.selectedSlides();
+      this.host.appendChild(this.slideLayoutSection(slides));
+      this.host.appendChild(this.slideSizeSection(slides));
       this.appendMorph();
       return;
     }
@@ -546,7 +550,10 @@ export class Inspector {
     if (selected.length === 0) {
       this.host.appendChild(sectionTitle('slide'));
       const slide = deck.slides[slideIndex];
-      if (slide) this.host.appendChild(this.slideLayoutSection([slide]));
+      if (slide) {
+        this.host.appendChild(this.slideLayoutSection([slide]));
+        this.host.appendChild(this.slideSizeSection([slide]));
+      }
       this.appendMorph();
       return;
     }
@@ -696,6 +703,156 @@ export class Inspector {
         mixed: backgrounds.mixed,
       },
     ));
+    return section.section;
+  }
+
+  /** Per-slide canvas size override, for custom figure dimensions alongside regular slides. */
+  private slideSizeSection(slides: Slide[]): HTMLElement {
+    const deck = this.store.get().deck;
+    const anyCustom = slides.some((slide) => slide.canvas !== undefined);
+    const section = optionSection('Canvas', 'slide-size-options', anyCustom ? 'custom' : undefined);
+    const selectedIds = new Set(slides.map((slide) => slide.id));
+    const effective = slides.map((slide) => slideCanvas(deck, slide));
+    const sharedW = commonValue(effective.map((c) => c.w));
+    const sharedH = commonValue(effective.map((c) => c.h));
+    const allDefault = slides.every((slide) => slide.canvas === undefined);
+
+    const presetKey = (c: Canvas): string => `${c.w}x${c.h}`;
+    const presetRow = document.createElement('label');
+    presetRow.className = 'field';
+    const presetLabel = document.createElement('span');
+    presetLabel.textContent = 'Size';
+    const presetSelect = document.createElement('select');
+    presetSelect.dataset.slideSizePreset = 'true';
+
+    const matchedPreset = sharedW !== null && sharedH !== null
+      ? SLIDE_SIZE_PRESETS.find((preset) => preset.w === sharedW && preset.h === sharedH)
+      : undefined;
+
+    if (sharedW === null || sharedH === null) {
+      const mixed = document.createElement('option');
+      mixed.value = '__mixed__';
+      mixed.textContent = 'Mixed';
+      mixed.disabled = true;
+      presetSelect.appendChild(mixed);
+    }
+
+    const defaultOption = document.createElement('option');
+    defaultOption.value = '__default__';
+    defaultOption.textContent = `Deck default (${deck.canvas.w} × ${deck.canvas.h})`;
+    presetSelect.appendChild(defaultOption);
+
+    for (const preset of SLIDE_SIZE_PRESETS) {
+      if (preset.w === deck.canvas.w && preset.h === deck.canvas.h) continue;
+      const option = document.createElement('option');
+      option.value = presetKey(preset);
+      option.textContent = `${preset.label} (${preset.w} × ${preset.h})`;
+      presetSelect.appendChild(option);
+    }
+
+    if (sharedW !== null && sharedH !== null && !allDefault && !matchedPreset) {
+      const custom = document.createElement('option');
+      custom.value = '__custom__';
+      custom.textContent = `Custom (${sharedW} × ${sharedH})`;
+      custom.disabled = true;
+      presetSelect.appendChild(custom);
+    }
+
+    if (sharedW === null || sharedH === null) {
+      presetSelect.value = '__mixed__';
+    } else if (allDefault || (sharedW === deck.canvas.w && sharedH === deck.canvas.h)) {
+      presetSelect.value = '__default__';
+    } else if (matchedPreset) {
+      presetSelect.value = presetKey(matchedPreset);
+    } else {
+      presetSelect.value = '__custom__';
+    }
+
+    const applySize = (nextSize: (slide: Slide, deckCanvas: Canvas) => Canvas | null, label: string): void => {
+      this.store.commit((next) => {
+        for (const slide of next.slides) {
+          if (!selectedIds.has(slide.id)) continue;
+          const target = nextSize(slide, next.canvas);
+          if (!target || sameCanvas(target, next.canvas)) {
+            delete slide.canvas;
+          } else {
+            slide.canvas = {
+              w: clampCanvasDimension(target.w),
+              h: clampCanvasDimension(target.h),
+            };
+          }
+        }
+      }, { label });
+    };
+
+    presetSelect.addEventListener('change', () => {
+      if (presetSelect.value === '__mixed__' || presetSelect.value === '__custom__') return;
+      if (presetSelect.value === '__default__') {
+        applySize(() => null, slides.length > 1 ? 'Reset slide sizes' : 'Reset slide size');
+        return;
+      }
+      const preset = SLIDE_SIZE_PRESETS.find((candidate) => presetKey(candidate) === presetSelect.value);
+      if (!preset) return;
+      applySize(
+        () => ({ w: preset.w, h: preset.h }),
+        slides.length > 1 ? `Set slide sizes to ${preset.label}` : `Set slide size to ${preset.label}`,
+      );
+    });
+    presetRow.append(presetLabel, presetSelect);
+    section.content.appendChild(presetRow);
+
+    const wField = numberField('W', sharedW, (value) => {
+      const w = clampCanvasDimension(value);
+      applySize(
+        (slide, deckCanvas) => ({ w, h: slideCanvas({ canvas: deckCanvas }, slide).h }),
+        slides.length > 1 ? 'Resize slides' : 'Resize slide',
+      );
+    });
+    const hField = numberField('H', sharedH, (value) => {
+      const h = clampCanvasDimension(value);
+      applySize(
+        (slide, deckCanvas) => ({ w: slideCanvas({ canvas: deckCanvas }, slide).w, h }),
+        slides.length > 1 ? 'Resize slides' : 'Resize slide',
+      );
+    });
+    wField.querySelector('input')?.setAttribute('data-slide-canvas-axis', 'w');
+    hField.querySelector('input')?.setAttribute('data-slide-canvas-axis', 'h');
+    section.content.appendChild(geometryRow('Pixels', wField, hField));
+
+    const actions = document.createElement('div');
+    actions.className = 'slide-size-actions';
+
+    const swap = button('Swap W/H', () => {
+      applySize((slide, deckCanvas) => {
+        const current = slideCanvas({ canvas: deckCanvas }, slide);
+        return { w: current.h, h: current.w };
+      }, 'Swap slide dimensions');
+    });
+    swap.title = 'Swap width and height';
+    actions.appendChild(swap);
+
+    const hasContent = slides.some((slide) => slide.elements.length > 0);
+    const fit = button('Fit content', () => {
+      this.store.commit((next) => {
+        for (const slide of next.slides) {
+          if (!selectedIds.has(slide.id)) continue;
+          fitSlideToContent(slide, next.canvas);
+        }
+      }, { label: slides.length > 1 ? 'Fit slides to content' : 'Fit slide to content' });
+    });
+    fit.disabled = !hasContent;
+    fit.title = 'Resize canvas tightly around all elements on this slide';
+    actions.appendChild(fit);
+
+    if (anyCustom) {
+      const reset = button('Reset', () => {
+        applySize(() => null, slides.length > 1 ? 'Reset slide sizes' : 'Reset slide size');
+      });
+      reset.title = `Return to deck default (${deck.canvas.w} × ${deck.canvas.h})`;
+      actions.appendChild(reset);
+    }
+
+    section.content.appendChild(actions);
     return section.section;
   }
 
@@ -4220,4 +4377,95 @@ function sharedValue<T>(values: T[]): { mixed: boolean; value: T | null } {
   if (values.length === 0) return { mixed: false, value: null };
   const mixed = !values.every((value) => Object.is(value, values[0]));
   return { mixed, value: mixed ? null : values[0] };
+}
+
+export interface SlideSizePreset {
+  label: string;
+  w: number;
+  h: number;
+}
+
+export const SLIDE_SIZE_PRESETS: readonly SlideSizePreset[] = [
+  { label: '16:9 Widescreen', w: 1920, h: 1080 },
+  { label: '4:3 Classic', w: 1440, h: 1080 },
+  { label: '1:1 Square', w: 1080, h: 1080 },
+  { label: '2:1 Wide figure', w: 1920, h: 960 },
+  { label: '3:1 Banner figure', w: 1920, h: 640 },
+  { label: '3:2 Column figure', w: 1200, h: 800 },
+  { label: '3:4 Tall figure', w: 900, h: 1200 },
+  { label: '9:16 Portrait', w: 1080, h: 1920 },
+];
+
+export function clampCanvasDimension(value: number): number {
+  if (!Number.isFinite(value)) return MIN_SLIDE_CANVAS;
+  return Math.round(Math.max(MIN_SLIDE_CANVAS, Math.min(MAX_SLIDE_CANVAS, value)));
+}
+
+/**
+ * Resize a slide's canvas to wrap all of its elements tightly with `padding`
+ * pixels on every side, shifting elements (and curve control points) so the
+ * figure sits cleanly inside the new canvas.
+ */
+export function fitSlideToContent(slide: Slide, deckCanvas: Canvas, padding = 32): boolean {
+  if (slide.elements.length === 0) return false;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const include = (x: number, y: number): void => {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  };
+
+  for (const el of slide.elements) {
+    const box = rotatedBounds(el);
+    include(box.x, box.y);
+    include(box.x + box.w, box.y + box.h);
+    if (el.type === 'shape' && el.control) {
+      // Exact quadratic Bézier extrema along x and y between the line endpoints and control point.
+      const rad = (el.rot * Math.PI) / 180;
+      const cx = el.x + el.w / 2;
+      const cy = el.y + el.h / 2;
+      const dx = (el.w / 2) * Math.cos(rad);
+      const dy = (el.w / 2) * Math.sin(rad);
+      const p0x = cx - dx;
+      const p0y = cy - dy;
+      const p2x = cx + dx;
+      const p2y = cy + dy;
+      const p1x = el.control.x;
+      const p1y = el.control.y;
+      const quadExtreme = (a: number, b: number, c: number): number | null => {
+        const denom = a - 2 * b + c;
+        if (Math.abs(denom) < 1e-6) return null;
+        const t = (a - b) / denom;
+        if (t <= 0 || t >= 1) return null;
+        return (1 - t) * (1 - t) * a + 2 * (1 - t) * t * b + t * t * c;
+      };
+      const ex = quadExtreme(p0x, p1x, p2x);
+      const ey = quadExtreme(p0y, p1y, p2y);
+      include(ex ?? p0x, ey ?? p0y);
+    }
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return false;
+  const shiftX = Math.round(padding - minX);
+  const shiftY = Math.round(padding - minY);
+  for (const el of slide.elements) {
+    el.x += shiftX;
+    el.y += shiftY;
+    if (el.type === 'shape' && el.control) {
+      el.control = { x: el.control.x + shiftX, y: el.control.y + shiftY };
+    }
+  }
+  const w = clampCanvasDimension(maxX - minX + padding * 2);
+  const h = clampCanvasDimension(maxY - minY + padding * 2);
+  if (sameCanvas({ w, h }, deckCanvas)) {
+    delete slide.canvas;
+  } else {
+    slide.canvas = { w, h };
+  }
+  return true;
 }

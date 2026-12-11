@@ -6,7 +6,7 @@ import './collab.css';
 import '../lightTheme.css';
 import './mobile.css';
 import { applyUiTheme } from '../uiTheme.js';
-import { emptyDeck, type Deck, type Slide } from '@shared/deck.js';
+import { emptyDeck, sameCanvas, slideCanvas, type Deck, type Slide } from '@shared/deck.js';
 import { setIdSuffix } from '@shared/geometry.js';
 import { commentThreads, findComment, openThreadCount, type CommentThread } from '@shared/comments.js';
 import { slideTitle } from '@shared/deckDigest.js';
@@ -107,7 +107,11 @@ class SlideView {
   }
 
   show(deck: Deck, slide: Slide | undefined): void {
-    if (this.drawn && this.drawn.slide === slide && this.drawn.deck.canvas === deck.canvas) return;
+    if (
+      this.drawn
+      && this.drawn.slide === slide
+      && sameCanvas(slideCanvas(this.drawn.deck, this.drawn.slide), slideCanvas(deck, slide))
+    ) return;
     releasePreviewVideos(this.host);
     this.host.replaceChildren();
     this.stage = null;
@@ -136,7 +140,7 @@ class SlideView {
   private fit(): void {
     if (!this.stage || !this.drawn) return;
     const box = this.host.getBoundingClientRect();
-    applyStageScale(this.stage, this.drawn.deck, { w: box.width, h: box.height });
+    applyStageScale(this.stage, this.drawn.deck, { w: box.width, h: box.height }, this.drawn.slide);
   }
 }
 

@@ -1,4 +1,4 @@
-import type { SlideElement } from '@shared/deck.js';
+import { slideCanvas, type SlideElement } from '@shared/deck.js';
 import type { Rect } from '@shared/geometry.js';
 import { rotatedBounds, type EditorCanvas } from './canvas.js';
 import type { EditorStore } from './store.js';
@@ -234,7 +234,7 @@ export class CanvasRulers {
     const { left, top, scale } = this.canvas.stagePlacement();
     const width = Math.max(0, this.host.clientWidth - RULER_SIZE);
     const height = Math.max(0, this.host.clientHeight - RULER_SIZE);
-    const { w, h } = this.store.get().deck.canvas;
+    const { w, h } = slideCanvas(this.store.get().deck, this.store.slide);
     // Positions along each ruler, which starts after the corner square.
     const originX = left - RULER_SIZE;
     const originY = top - RULER_SIZE;

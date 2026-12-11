@@ -1,5 +1,5 @@
 import { curvedShadowClasses } from '@shared/shapeShadow.js';
-import { MIRRORED_TEXT_STYLE_PROPERTIES } from '@shared/deck.js';
+import { MIRRORED_TEXT_STYLE_PROPERTIES, slideCanvas } from '@shared/deck.js';
 import type { Deck, MediaEffect, Slide, SlideElement } from '@shared/deck.js';
 import { fitScale } from '@shared/geometry.js';
 import { elementTransform } from '@shared/flip.js';
@@ -1423,14 +1423,16 @@ export function applyStageScale(
   stage: HTMLElement,
   deck: Deck,
   viewport: { w: number; h: number },
+  slide?: Pick<Slide, 'canvas'> | null,
 ): number {
-  const scale = fitScale(deck.canvas, viewport);
-  stage.style.width = `${deck.canvas.w}px`;
-  stage.style.height = `${deck.canvas.h}px`;
+  const canvas = slideCanvas(deck, slide);
+  const scale = fitScale(canvas, viewport);
+  stage.style.width = `${canvas.w}px`;
+  stage.style.height = `${canvas.h}px`;
   stage.style.transform = `scale(${scale})`;
   stage.style.transformOrigin = 'top left';
   stage.style.position = 'absolute';
-  stage.style.left = `${(viewport.w - deck.canvas.w * scale) / 2}px`;
-  stage.style.top = `${(viewport.h - deck.canvas.h * scale) / 2}px`;
+  stage.style.left = `${(viewport.w - canvas.w * scale) / 2}px`;
+  stage.style.top = `${(viewport.h - canvas.h * scale) / 2}px`;
   return scale;
 }

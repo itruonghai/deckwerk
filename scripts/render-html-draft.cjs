@@ -64,14 +64,21 @@ async function render() {
 }
 
 async function capture(win, index) {
-  await win.webContents.executeJavaScript(`(() => {
+  const size = await win.webContents.executeJavaScript(`(() => {
     const slides = [...document.querySelectorAll('section.slide, .slide')];
     slides.forEach((slide, i) => { slide.style.display = i === ${index} ? '' : 'none'; });
-    document.documentElement.style.cssText += ';margin:0;width:${job.canvas.w}px;height:${job.canvas.h}px;overflow:hidden';
-    document.body.style.cssText += ';margin:0;width:${job.canvas.w}px;height:${job.canvas.h}px;overflow:hidden';
-    return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    const active = slides[${index}];
+    const w = Math.max(1, Math.round(active?.offsetWidth || ${job.canvas.w}));
+    const h = Math.max(1, Math.round(active?.offsetHeight || ${job.canvas.h}));
+    document.documentElement.style.cssText += ';margin:0;width:' + w + 'px;height:' + h + 'px;overflow:hidden';
+    document.body.style.cssText += ';margin:0;width:' + w + 'px;height:' + h + 'px;overflow:hidden';
+    return { w, h };
   })()`);
-  return win.webContents.capturePage({ x: 0, y: 0, width: job.canvas.w, height: job.canvas.h });
+  win.setContentSize(size.w, size.h);
+  await win.webContents.executeJavaScript(
+    'new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))',
+  );
+  return win.webContents.capturePage({ x: 0, y: 0, width: size.w, height: size.h });
 }
 
 async function settle(win) {

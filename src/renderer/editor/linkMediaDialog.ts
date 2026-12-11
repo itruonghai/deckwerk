@@ -1,4 +1,4 @@
-import { NEW_MEDIA_FIT } from '@shared/deck.js';
+import { NEW_MEDIA_FIT, slideCanvas } from '@shared/deck.js';
 import { makeId } from '@shared/geometry.js';
 import { isLinkedMediaSrc, linkedMediaKind, linkedMediaStart, videoEmbedFor } from '@shared/linkedMedia.js';
 import { barIconButton, LINK_ICON } from './shellWiring.js';
@@ -235,13 +235,14 @@ export function insertLinkedMedia(store: EditorStore, src: string, probed: Probe
   store.commit((deck) => {
     const slide = deck.slides[store.get().slideIndex];
     if (!slide) return;
-    const scale = Math.min(1, (deck.canvas.w * 0.8) / probed.width, (deck.canvas.h * 0.8) / probed.height);
+    const canvas = slideCanvas(deck, slide);
+    const scale = Math.min(1, (canvas.w * 0.8) / probed.width, (canvas.h * 0.8) / probed.height);
     const w = Math.round(probed.width * scale);
     const h = Math.round(probed.height * scale);
     const base = {
       id,
-      x: Math.round((deck.canvas.w - w) / 2),
-      y: Math.round((deck.canvas.h - h) / 2),
+      x: Math.round((canvas.w - w) / 2),
+      y: Math.round((canvas.h - h) / 2),
       w,
       h,
       rot: 0,

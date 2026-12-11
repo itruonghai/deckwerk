@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
-import type { Deck, Slide } from '@shared/deck.js';
+import { slideCanvas, type Deck, type Slide } from '@shared/deck.js';
 import type { WebExportQuality } from '@shared/ipc.js';
 import { isLinkedMediaSrc } from '@shared/linkedMedia.js';
 import { loadTheme, resolveAsset } from './deckStore.js';
@@ -487,7 +487,8 @@ export function renderedLongEdge(deck: Deck, rel: string): number {
   const canvasEdge = Math.max(deck.canvas.w, deck.canvas.h);
   let edge = 0;
   for (const slide of deck.slides) {
-    if (slide.background.image === rel) edge = Math.max(edge, canvasEdge);
+    const sc = slideCanvas(deck, slide);
+    if (slide.background.image === rel) edge = Math.max(edge, sc.w, sc.h);
     for (const el of slide.elements) {
       if (el.type === 'image' || el.type === 'video') {
         if (el.src !== rel && !(el.type === 'video' && el.poster === rel)) continue;

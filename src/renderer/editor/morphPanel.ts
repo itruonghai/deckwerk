@@ -1,4 +1,4 @@
-import type { Slide } from '@shared/deck.js';
+import { slideCanvas, type Slide } from '@shared/deck.js';
 import { durationField } from './durationField.js';
 import { MORPH_NAME } from '@shared/featureNames.js';
 import { makeId } from '@shared/geometry.js';
@@ -432,7 +432,7 @@ export class MorphPanel {
     const label = document.createElement('div');
     label.className = 'morph-preview-label';
     label.textContent = labelText;
-    const canvas = this.store.get().deck.canvas;
+    const canvas = slideCanvas(this.store.get().deck, slide);
     const frame = this.previewFrame(slide, side, interactive, canvas);
     // The label carries the slide number, which a reorder can change under a
     // surface that is otherwise still valid.
